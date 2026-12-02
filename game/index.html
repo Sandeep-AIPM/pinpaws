@@ -1,0 +1,1514 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PINPAWS</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&display=swap">
+<style>
+  /* Stage 1: plain shapes on a single dark scene. One look by choice, so colours are set explicitly. */
+  :root {
+    --bg: #0f1b26;
+    --field: #1b3347;
+    --wall: #8fb3cf;
+    --flipper: #f2a33a;
+    --ball: #ffffff;
+    --ink: #cfe0ee;
+    color-scheme: dark;
+  }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+</style>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  // ---------- constants (logical table units, 420 x 720) ----------
+  // Physics stays flat 2D at all times. Everything that sets the feel lives in this block.
+  const W = 420, H = 716;  // pass 5: wider (was 360). pass 6: tighter apron (was 720); the table also grows upward by TOPADD
+  const TOPADD = 56;       // pass 6: extra table height above the old top, so the top corners and the space above the cage are used
+  // ---- BALL AND FEEL TUNING (all the numbers that set the feel live here) ----
+  const R = 11;                 // ball radius (diameter 22): slightly bigger so it reads as a heavy metal ball, still well under half a mushroom cap
+  const G = 800;                // gravity going down, units/s^2 (was 1250; 800 cuts the fall speed by about 20%)
+  const G_UP = 1000;            // gravity while the ball is rising: a flipper shot climbs further, but the fall back down stays heavy
+  const DT = 1 / 240;           // fixed physics step (each step is split into smaller substeps when anything moves fast)
+  const MAX_MOVE = R * 0.5;     // the ball (and flipper tip, relative to it) never moves further than this in one substep
+  const MAX_SUBSTEPS = 6;
+  const TIME_SCALE = 1;         // 1 = full speed; lower slows the whole game (ball, flippers, timers)
+  const MAX_SPEED = 1180;       // speed cap for the ball (1500 originally, 950 in pass 2); a bit above FLIP_CAP so it never clips a shot
+  const FLIP_CAP = 1120;        // max ball speed a perfect (tip) flipper hit can give (1300 originally, 840 in pass 2)
+  const FLIP_CAP_BASE = 0.95;   // share of FLIP_CAP a hit right at the flipper base gets; it grows to 1 at the tip, so where the ball meets the flipper still matters
+  const WALL_E = 0.5;           // wall bounciness
+  const ROLL_FRICTION = 0.9;    // 1/s: a ball touching a wall or rail loses this fraction of its sliding speed every second
+  const AIR_DRAG = 0.12;        // 1/s: gentle drag in the air so the ball does not keep too much speed
+
+  // flippers: length ~3 ball diameters, tips ~1.75 diameters apart (a little forgiving)
+  const FL = { len: 60, r0: 9, r1: 5, rest: 0.45, up: -0.55, wUp: 20, wDown: 14, minHold: 0.12, pivotY: 672, kickRad: 0.78, roll: 4.5 }; // roll: extra friction on a resting flipper so the ball settles before a flick
+  const TIP_GAP = 38;
+  // pop-up ball: launch speed and sideways drift (units/s, random sign)
+  const POPUP = { vy: -600, drift: [16, 26] };
+  // obstacle kicks: the ball leaves a bumper / post face at least this fast (units/s). All soft: they push the ball, they never launch it.
+  const BUMPER_KICK = 340, BUMPER_E = 0.8, BUMPER_LIFT = 0.6, CAGE_KICK = 230, BOARD_KICK = 280; // pass 10: the mushrooms are soft: a clip gives a small deflection and the ball keeps flowing
+  const SLING_SLIDE = 0.5; // share of the sideways (along-the-face) speed a post keeps, so its kick, not the old direction, decides where the ball goes
+  const SLING_KICK = 210, SLING_LIFT = 0.5, SLING_MIN_HIT = 230, SLING_COOL = 0.25; // the angled post faces are gentle on purpose
+  const UPPER_POWER = 1;    // pass 10: the same hit-speed multiplier as the lower flippers (the pass-9 cut is undone); the lion-hit rate is tuned with angle and position
+  const UPPER_LEN = 38, UPPER_XL = 132, UPPER_XR = 297, UPPER_YL = 378, UPPER_YR = 378, UPPER_REST = [-0.9, -0.47], UPPER_UP = -1.0;   // master-layout 11 and 12: lowered to clear the trail's tail; at rest each one already points up toward the lion
+  const pivotX = W / 2 - TIP_GAP / 2 - FL.len * Math.cos(FL.rest);
+  // side = which touch zone / key drives it (0 left, 1 right); s = which way the flipper points
+  const mkFlipper = (side, px, py, len, rest, up, power = 1, upper = false) => ({ side, s: side === 0 ? 1 : -1, px, py, len, rest, up, a: rest, w: 0, held: false, hold: 0, power, upper }); // power: multiplies the hit speed (the short upper flippers need it to reach the lion)
+  const flippers = [
+    mkFlipper(0, pivotX, FL.pivotY, FL.len, FL.rest, FL.up),          // 0: lower left
+    mkFlipper(1, W - pivotX, FL.pivotY, FL.len, FL.rest, FL.up),      // 1: lower right
+    mkFlipper(0, UPPER_XL, UPPER_YL, UPPER_LEN, UPPER_REST[0], UPPER_UP, UPPER_POWER, true),           // 2: upper left (same button as lower left)
+    mkFlipper(1, UPPER_XR, UPPER_YR, UPPER_LEN, UPPER_REST[1], UPPER_UP, UPPER_POWER, true)         // 3: upper right, a little higher
+  ];
+
+  // ---------- walls: arch + side walls + curved guide rails that run straight into the flippers ----------
+  const segs = [];
+  const archC = { x: W / 2, y: 180 }, archRX = W / 2 - 14, archRY = 166 + TOPADD, ARCH_N = 2.4; // the top is a squarish arch (a superellipse): it widens with the table and the corners stay playable
+  const archPts = [];
+  for (let i = 0; i <= 96; i++) { const t = Math.PI + (Math.PI * i) / 96, c = Math.cos(t), sn = Math.sin(t); archPts.push([archC.x + archRX * Math.sign(c) * Math.abs(c) ** (2 / ARCH_N), archC.y + archRY * Math.sign(sn) * Math.abs(sn) ** (2 / ARCH_N)]); }
+  const wallL = archC.x - archRX, wallR = archC.x + archRX, RAIL_Y = 560;
+  // the rail ends on the TOP surface of each flipper's pivot cap (not its centre), so there is no step to catch the ball
+  const joinL = [flippers[0].px + FL.r0 * Math.sin(FL.rest), flippers[0].py - FL.r0 * Math.cos(FL.rest)];
+  const joinR = [W - joinL[0], joinL[1]];
+  const railL = (() => { // cubic: leaves the wall straight down, arrives along the flipper's own slope
+    const P = [[wallL, RAIL_Y], [wallL, RAIL_Y + 75], [joinL[0] - 40 * Math.cos(FL.rest), joinL[1] - 40 * Math.sin(FL.rest)], joinL], pts = [];
+    for (let i = 0; i <= 16; i++) { const t = i / 16, u = 1 - t; pts.push([0, 1].map(k => u * u * u * P[0][k] + 3 * u * u * t * P[1][k] + 3 * u * t * t * P[2][k] + t * t * t * P[3][k])); }
+    return pts;
+  })();
+  const railR = railL.map(p => [W - p[0], p[1]]);
+  const polySegs = pts => pts.slice(1).map((p, i) => [pts[i][0], pts[i][1], p[0], p[1]]);
+  segs.push(...polySegs(archPts), [wallL, archC.y, wallL, RAIL_Y], [wallR, archC.y, wallR, RAIL_Y], ...polySegs(railL), ...polySegs(railR));
+
+  // ---------- table pieces ----------
+  // Layout, top to bottom (mirrors the Waluigi table's flow, in farm clothes):
+  //   top      the lion's cage on its mound
+  //   upper    three mushroom bumpers in an uneven triangle; a rabbit burrow and a hollow-log gate (linked portals) on the sides; a small flipper and a wooden target board on each wall
+  //   middle   the flat paw panel; the seven PINPAWS flowers in a V ring around two tall mossy posts
+  //   lower    guide rails into the two main flippers; the centre gap is the only way out
+  const cage = { x: W / 2, y: 142, r: 58, pulse: 0, hp: 100, cool: 0, hits: 0, worry: 0, tw: null, twN: 0 }; // pass 8: r 60 = one solid circle covering the whole fence ring and lion, so nothing can slip behind it
+  // The Help bubble (pass 10): a small square speech box above the lion. It shows for HELP.show seconds when a game starts, then fades; it comes back for HELP.again seconds whenever the lion has not been hit for HELP.idle seconds.
+  const HELP = { show: 4, again: 2, idle: 25, fade: 0.4 };
+  let helpT = HELP.show, helpDur = HELP.show, helpIdle = 0;   // time left on screen, how long this showing lasts, time since the last cage hit
+  const TWITCH = { dur: 0.5, every: [3, 2, 1] }; // the lion twitches every 3rd hit, every 2nd below 66% health, every hit below 33%
+  // stage 3 goal: every hit on the cage does small damage; at 0 the cage breaks and the lion goes free
+  const GOAL = { hp: 100, damage: 8, balls: 3, celebrate: 1.8, hitCool: 0.5, ballCool: 1.5 }; // hitCool: a cage hit counts at most once per half second, so a trapped ball cannot count several hits in a row
+  // Three mushrooms, deliberately uneven: different heights, spacing, cap tilt and size (the middle one is the smallest).
+  // The middle one sits low and to the left, so the centre lane from the lower flippers up to the lion is clear.
+  const bumpers = [   // pass 10: exactly three, in the master-layout positions: 6 lower right, 7 lower left, 8 top right. None sits above a flipper tip or on a shot line.
+    { x: 341, y: 469, r: 21, tilt: 0.05 },   // 6
+    { x: 164, y: 443, r: 21, tilt: -0.06 },  // 7 (clear of the left lower flipper's tip shots)
+    { x: 306, y: 41, r: 21, tilt: 0.04 }     // 8
+  ].map(o => ({ ...o, pulse: 0 }));
+  // Pass 9: the rock and the stump are gone (the stump killed perfect shots, the rock sat in the animal path's entry). Nothing stands in the middle lane.
+  const STUMP_E = 0.45;
+  const obstacles = [];
+  // Twin burrows, linked both ways: a ball that drops into the mouth of one comes out of the other, keeping the side it was heading to. Each exit has a FIXED direction (exitL when the ball
+  // was heading left, exitR when heading right), chosen so it never points at the cage, the heart bar, the other burrow, or a wall within 2 balls. Nothing steers a ball.
+  // r = the hole's mouth, the only part that acts: the ring round it is flat painting. A ball leaves with 70% of its entry speed (never under 60% of a top flipper hit), and
+  // for a few seconds no gate takes it again, so no ball can cycle through both burrows more than once.
+  const dirOf = (deg, sx) => [sx * Math.cos(deg * Math.PI / 180), -Math.sin(deg * Math.PI / 180)];   // deg above the horizontal, sx -1 left / +1 right
+  const portals = [
+    { kind: 'burrow', rim: 'brown', x: 99, y: 324, r: 14, pulse: 0, exitL: dirOf(70, -1), exitR: dirOf(12, 1) },     // 9: left, lower
+    { kind: 'burrow', rim: 'moss', x: 338, y: 146, r: 14, pulse: 0, exitL: dirOf(-62, -1), exitR: dirOf(10, 1) }      // 10: right, upper, beside the cage
+  ];
+  const TUNNEL = { time: 0.14, keep: 0.7, minSpeedShare: 0.6, cool: 0.8, lockSame: 3, lockAny: 5, maxUses: 2, window: 4 };
+  TUNNEL.minSpeed = TUNNEL.minSpeedShare * FLIP_CAP;
+  const LEAF = ['#b4ec7a', '#79cc5c', '#4aa347', '#fff0b0'];
+  const PANEL = { x: W / 2, y: 444, w: 64, h: 56 }; // pass 8: the flat paw-print decal painted on the grass (no frame). Drawn only, never blocks the ball; it pops when the power-up triggers
+  // Pass 9: the posts form a V with its point at the BOTTOM (the layout-plan and Waluigi shape): the TALL side stands toward the WALL and the long slanted face FALLS toward the centre,
+  // so a ball landing on it rolls and bounces back toward the flippers and the middle. A fat triangle: 56 wide, 52 deep, a short bevelled top, a thick base.
+  // Corners (left post; the right one is mirrored): base-wall side, base-centre side, top-centre side (end of the long face), top-wall side.
+  // Pass 10: the foot of each post is rounded (radius about a third of its width) and the toe on the centre side has a small bevel; the collision is the same outline.
+  const POST_OUTLINE = (() => { // left post: top-wall corner, top-centre corner (the long face starts here), toe bevel start (on the long face), toe bevel end (on the base), then along the base and round the foot
+    const pts = [[88, 526], [102, 526], [137.7, 572.5], [136, 578], [104, 578]];
+    for (let i = 1; i <= 6; i++) { const a = Math.PI / 2 + (Math.PI / 2) * i / 6; pts.push([104 + 18 * Math.cos(a), 560 + 18 * Math.sin(a)]); }
+    return pts;   // the last point (86, 560) joins the first one by the straight outer edge
+  })();
+  const posts = [false, true].map(m => ({ pts: POST_OUTLINE.map(p => (m ? [W - p[0], p[1]] : p)), pulse: 0, cool: 0, lift: 0, slide: 1, kick: 160 })); // only the long face (segment 1) turns a landing ball: no lift, it keeps its sideways speed and rolls down the slope
+  // PINPAWS letters: seven rollover flowers in a V ring around the posts (outer-upper, outer-lower, inner, bottom, inner, outer-lower, outer-upper).
+  // A ball passing over one blooms it. They do not block the ball.
+  const WORD = 'PINPAWS';
+  const FLOWER_COLORS = ['#5b8def', '#f2c230', '#ef7fb0', '#a78bfa', '#ff8a4c', '#4fd1c5', '#ef6b6b'];
+  const FLOWER_POS = [[126, 492], [70, 526], [186, 512], [W / 2, 570], [234, 512], [W - 70, 526], [W - 126, 492]];   // pass 10: clear of mushrooms 6 and 7 and of the pool   // pass 9 checkpoint 4: the outer pair sit a little higher and further in, clear of the pool
+  const flowers = [...WORD].map((ch, i) => ({ ch, x: FLOWER_POS[i][0], y: FLOWER_POS[i][1], r: 20, lit: false, bloom: 0, color: FLOWER_COLORS[i] }));
+  // glowing chevrons painted on the floor, pointing up the clear centre lane toward the lion
+  // Painted floor arrows. The bright ones (real) give a rolling ball a gentle push of ARROW.boost (13%) along the arrow, never above MAX_SPEED; the dim ones are only decoration.
+  // Two in the lion lane, and one just beyond each gate exit (the burrow throws balls right, the log throws them left).
+  const ARROW = { boost: 0.13, r: 22, cool: 0.5, align: 0.3 };
+  const ARROWS = [   // pass 10: just the two lane arrows (17); no arrow beside a gate, so nothing boosts a ball toward the other burrow
+    { x: W / 2, y: 388, a: -Math.PI / 2, real: true }, { x: W / 2, y: 346, a: -Math.PI / 2, real: true }
+  ].map(o => ({ ...o, pulse: 0 }));
+  // ---------- the river and the pool (pass 9, checkpoint 4) ----------
+  // The waterfall stands OUTSIDE the table (top left). Its water runs down a channel along the outside of the left wall, comes in THROUGH the left wall (RIVER_IN), crosses a short
+  // stretch of the table, widens into a pool in the lower left and leaves through the left wall again (RIVER_OUT). The river is about 2 ball widths wide and pure flat scenery:
+  // the ball rolls over it freely, no drag and no push. The POOL is the only water that matters: the ball still rolls through it freely, but it wakes the frog.
+  // Nothing in the water ever slows, holds or steers a ball.
+  const RIVER = { hw: 22 };
+  const RIVER_IN = [[-14, 296], [8, 302], [24, 320], [33, 348], [38, 382], [46, 412], [54, 430]];   // ends inside the pool; the water edge stays 55+ from the upper-left flipper
+  const RIVER_OUT = [[40, 474], [28, 486], [10, 496], [-14, 502]];                                   // starts inside the pool, leaves through the left wall
+  const RIVER_FALL = [[0, 108], [-4, 130], [-9, 180], [-10, 230], [-6, 268], [-14, 296]];            // the outside channel: from where the waterfall lands to the wall (drawn on the screen layer)
+  const POOL = { x: 66, y: 452, rx: 40, ry: 30 };                                                     // fully on the table: rim stones, lily pads, cattails, the frog
+  const inPool = (x, y, k = 1) => ((x - POOL.x) / (POOL.rx * k)) ** 2 + ((y - POOL.y) / (POOL.ry * k)) ** 2 < 1;
+  // The frog (about 1.2 ball diameters wide) sits on a flat stone at the pool's rim, BESIDE a lily pad. When a ball rolls into the pool (and he is rested) he hops up and headbutts it
+  // after `hit` seconds: a gentle push of `speed` in a random direction across a wide upward arc (`arc` each side of straight up, about 140 degrees in all), never downward, never aimed.
+  const FROG = { x: 100, y: 470, hit: 0.12, dur: 0.8, speed: 460, arc: 70 * Math.PI / 180, coolT: 2, cool: 0, act: -1, pushed: false, tgt: null, count: 0, lx: 0, ly: 0, log: [] };
+  const PADS = [[78, 467, 10, 0.4, true], [50, 440, 9, 2.2, false], [60, 470, 7, 4.1, false]];     // lily pads on the water (flat), the first beside the frog; the last flag = a pink flower
+  const RIVER_ROCKS = [[22, 330, 6], [41, 366, 5.5], [24, 505, 5]];                                   // flat stones in and beside the river: decoration only
+  function flowPts(ctrl) { // Catmull-Rom through the control points, resampled about every 5 units, with the flow direction at each point
+    const c = ctrl, raw = [];
+    for (let i = 0; i < c.length - 1; i++) {
+      const p0 = c[Math.max(i - 1, 0)], p1 = c[i], p2 = c[i + 1], p3 = c[Math.min(i + 2, c.length - 1)];
+      for (let t = 0; t < 1; t += 1 / 16) { const t2 = t * t, t3 = t2 * t; raw.push([0, 1].map(k => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3))); }
+    }
+    raw.push(c[c.length - 1]);
+    const pts = [raw[0]]; for (const p of raw) { const q = pts[pts.length - 1]; if (Math.hypot(p[0] - q[0], p[1] - q[1]) >= 5) pts.push(p); }
+    return pts.map((p, i) => { const a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, pts.length - 1)], dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1; return { x: p[0], y: p[1], fx: dx / l, fy: dy / l }; });
+  }
+  const riverIn = flowPts(RIVER_IN), riverOut = flowPts(RIVER_OUT), riverFall = flowPts(RIVER_FALL), riverExit = flowPts([[-14, 502], [-70, 522], [-170, 546], [-420, 572]]);   // riverExit: where the water goes after it leaves through the wall (screen layer, runs off the edge)
+  // ---------- the animal path (pass 9): a flat sandy path that arcs over the top BEHIND the cage; one type of animal walks it at a time ----------
+  // The path is flat decoration (the ball rolls over it freely). It enters through the right wall, passes over the top and leaves through the left wall above the stream.
+  // Every solid piece stays at least GAP (2.5 ball diameters) from the path EDGE, so a walking animal always keeps more than that from them.
+  const PATH = { w: 33, ctrl: [[238, -66], [224, -40], [192, -6], [148, 34], [116, 80], [104, 130], [101, 182], [110, 230], [134, 266], [176, 286], [230, 292], [290, 292], [352, 285], [412, 282], [446, 282]] };   // pass 10: 1.5 balls wide; ends outside the rim, in the two forest-entrance gaps (top and right wall)
+  const GAP = 5 * R;       // 2.5 ball diameters = 5 radii = 55 units: the least gap between solid pieces, walls and walking animals
+  // The herd: one TYPE at a time walks the path, alternating direction; the next type is random, never the same twice in a row; 8 to 12 s of rest between groups.
+  const HERD = { pause: [8, 12], first: 2.5, spaceJit: 24, wait: 2.5, last: '', dir: -1 };
+  // r = the one solid rounded body (ears, antlers, legs and tail are only decoration); speed in units per second; count = how many in a line.
+  const KINDS = {   // e = share of the arrival speed the ball leaves with (relative to the animal); minKick = the least it leaves with; spread = random angle added (rad)
+    sheep: { r: 16, speed: 30, count: [2, 3], e: 0.85, minKick: 110 },                               // slow and woolly: a big soft bounce
+    bunny: { r: 11, speed: 105, count: [3, 5], hop: 3.4, e: 0.40, minKick: 80 },                     // fast and light: only a small bump (hop = hops per second)
+    deer: { r: 14, speed: 62, count: [1, 1], e: 1.0, minKick: 650, spread: 10 * Math.PI / 180 }      // strong and quick: kicks the ball away hard, with a small random angle
+  };
+  // A ball that touches the same animal for stuckT seconds, bounces off it 4 times within 2 s, or is pinned between it and a wall, is ignored by that animal for ignoreT seconds.
+  const ANIMAL = { stuckT: 1, ignoreT: 2 };
+  const insideTable = (x, y) => x > wallL && x < wallR && (y >= archC.y || Math.abs((x - archC.x) / archRX) ** ARCH_N + Math.abs((y - archC.y) / archRY) ** ARCH_N < 1);
+  const pathPts = (() => { // Catmull-Rom through the control points, resampled about every 3 units, with the running length s and the direction of travel at each point
+    const c = PATH.ctrl, raw = [];
+    for (let i = 0; i < c.length - 1; i++) {
+      const p0 = c[Math.max(i - 1, 0)], p1 = c[i], p2 = c[i + 1], p3 = c[Math.min(i + 2, c.length - 1)];
+      for (let t = 0; t < 1; t += 1 / 24) { const t2 = t * t, t3 = t2 * t; raw.push([0, 1].map(k => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3))); }
+    }
+    raw.push(c[c.length - 1]);
+    const pts = [raw[0]]; for (const p of raw) { const q = pts[pts.length - 1]; if (Math.hypot(p[0] - q[0], p[1] - q[1]) >= 3) pts.push(p); }
+    let s = 0;
+    return pts.map((p, i) => { if (i) s += Math.hypot(p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]); const a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, pts.length - 1)], dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1; return { x: p[0], y: p[1], tx: dx / l, ty: dy / l, s }; });
+  })();
+  const PATH_LEN = pathPts[pathPts.length - 1].s;
+  function pathAt(s) { // the point at running length s (it carries on straight past either end, out beyond the walls)
+    const n = pathPts.length;
+    if (s <= 0) { const p = pathPts[0]; return { x: p.x + p.tx * s, y: p.y + p.ty * s, tx: p.tx, ty: p.ty }; }
+    if (s >= PATH_LEN) { const p = pathPts[n - 1], e = s - PATH_LEN; return { x: p.x + p.tx * e, y: p.y + p.ty * e, tx: p.tx, ty: p.ty }; }
+    let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (pathPts[m].s <= s) lo = m; else hi = m; }
+    const a = pathPts[lo], b = pathPts[hi], u = (s - a.s) / ((b.s - a.s) || 1);
+    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, tx: a.tx + (b.tx - a.tx) * u, ty: a.ty + (b.ty - a.ty) * u };
+  }
+  const pathEnds = (() => { let a = 0, b = pathPts.length - 1; while (!insideTable(pathPts[a].x, pathPts[a].y)) a++; while (!insideTable(pathPts[b].x, pathPts[b].y)) b--; return [pathPts[a], pathPts[b]]; })();
+  let animals = [], animalHits = 0, animalSeq = 0;
+  const animalLog = []; // the last few hundred ball-animal bounces (for testing the feel)
+  const rand = (a, b) => a + Math.random() * (b - a);
+  function placeAnimal(an) { const p = pathAt(an.s); an.x = p.x; an.y = p.y; an.vx = p.tx * an.dir * an.speed; an.vy = p.ty * an.dir * an.speed; if (Math.abs(an.vx) > 4) an.face = Math.sign(an.vx); }
+  function spawnHerd(kind) {
+    const names = Object.keys(KINDS); let type = kind; if (!type) { const pick = names.filter(n => n !== HERD.last); type = pick[Math.floor(Math.random() * pick.length)]; }
+    const K = KINDS[type], n = K.count[0] + Math.floor(Math.random() * (K.count[1] - K.count[0] + 1));
+    HERD.last = type; HERD.dir = -HERD.dir;                     // alternate the direction
+    let s = HERD.dir > 0 ? -K.r - 20 : PATH_LEN + K.r + 20;     // the first animal starts just outside the wall; the rest follow in a line
+    animals = [];
+    for (let i = 0; i < n; i++) {
+      const an = { id: ++animalSeq, type, r: K.r, speed: K.speed * (0.94 + Math.random() * 0.12), dir: HERD.dir, s, ph: Math.random() * 6, face: HERD.dir > 0 ? 1 : -1, x: 0, y: 0, vx: 0, vy: 0, hop: K.hop || 0 };
+      placeAnimal(an); animals.push(an);
+      s -= HERD.dir * (2 * K.r + GAP + Math.random() * HERD.spaceJit);    // gap between animals in a line: at least 2.5 ball diameters, edge to edge
+    }
+  }
+  function stepHerd(dt) {
+    if (!animals.length) { HERD.wait -= dt; if (HERD.wait <= 0) spawnHerd(HERD.force); HERD.force = null; return; }
+    for (const an of animals) { an.s += an.dir * an.speed * dt; an.ph += dt * (an.hop ? an.hop * 6.2832 : an.speed * 0.2); placeAnimal(an); }
+    animals = animals.filter(an => an.dir > 0 ? an.s < PATH_LEN + an.r + 24 : an.s > -an.r - 24);
+    if (!animals.length) HERD.wait = rand(HERD.pause[0], HERD.pause[1]);
+  }
+  // ball against one walking animal: a modest, predictable kick, never faster than the ball arrived
+  function collideAnimals(b, dt) {
+    if (b.ign) for (const k in b.ign) if ((b.ign[k] -= dt) <= 0) delete b.ign[k];
+    let touching = null;
+    for (const an of animals) {
+      if (b.ign && b.ign[an.id] > 0) continue;
+      const dx = b.x - an.x, dy = b.y - an.y, minD = R + an.r, d2 = dx * dx + dy * dy;
+      if (d2 >= (minD + 3) * (minD + 3)) continue;
+      touching = an;
+      if (d2 >= minD * minD) continue;
+      const d = Math.sqrt(d2) || 1e-4, nx = dx / d, ny = dy / d;
+      b.x += nx * (minD - d); b.y += ny * (minD - d);
+      const vn = (b.vx - an.vx) * nx + (b.vy - an.vy) * ny;
+      if (vn < 0) {
+        const K = KINDS[an.type], rx = b.vx - an.vx, ry = b.vy - an.vy, rel = Math.hypot(rx, ry), target = Math.max(K.minKick, K.e * rel);   // the ball leaves (relative to the animal) at e of its arrival speed, never under minKick
+        let ox = rx - 2 * vn * nx, oy = ry - 2 * vn * ny; { const ol = Math.hypot(ox, oy) || 1; ox *= target / ol; oy *= target / ol; const dn = ox * nx + oy * ny; if (dn < 0.3 * target) { ox += (0.3 * target - dn) * nx; oy += (0.3 * target - dn) * ny; const l2 = Math.hypot(ox, oy) || 1; ox *= target / l2; oy *= target / l2; } }   // an elastic bounce, rescaled; always clearly away from the body
+        b.vx = an.vx + ox; b.vy = an.vy + oy;
+        if (K.spread) { const a = (Math.random() - 0.5) * K.spread, ca = Math.cos(a), sa = Math.sin(a), nvx = b.vx * ca - b.vy * sa; b.vy = b.vx * sa + b.vy * ca; b.vx = nvx; }
+        { const sp = Math.hypot(b.vx, b.vy); if (sp > MAX_SPEED) { b.vx *= MAX_SPEED / sp; b.vy *= MAX_SPEED / sp; } }
+        animalHits++; b.animAge = b.age; an.bounced = 1;
+        const bb = b.burst; if (bb && bb.id === an.id && b.age - bb.t0 < 2) { if (++bb.n >= 4) { (b.ign || (b.ign = {}))[an.id] = ANIMAL.ignoreT; b.burst = null; } } else b.burst = { id: an.id, t0: b.age, n: 1 };   // riding on one animal with hop after hop (4 bounces within 2 s): it lets the ball go
+        animalLog.push({ type: an.type, x: b.x, y: b.y, vx: b.vx, vy: b.vy, b }); if (animalLog.length > 600) animalLog.shift();
+      }
+      for (const s of segs) { // pinned: pushed into a wall and still overlapping the animal? then this animal lets the ball go
+        const sx = s[2] - s[0], sy = s[3] - s[1]; let t = ((b.x - s[0]) * sx + (b.y - s[1]) * sy) / (sx * sx + sy * sy); t = t < 0 ? 0 : t > 1 ? 1 : t;
+        if (Math.hypot(b.x - s[0] - sx * t, b.y - s[1] - sy * t) < R - 0.5) { (b.ign || (b.ign = {}))[an.id] = ANIMAL.ignoreT; break; }
+      }
+    }
+    if (touching) { b.animT = (b.animT || 0) + dt; if (b.animT > ANIMAL.stuckT) { (b.ign || (b.ign = {}))[touching.id] = ANIMAL.ignoreT; b.animT = 0; } } else b.animT = 0;
+  }
+  // power-ups the completed word can give (one at random). Only multiball for now; add more here later.
+  const POWERUPS = ['multiball'];
+  const MULTIBALL_EXTRA = 2;
+
+  // ---------- state ----------
+  let arrowHits = 0, balls = [], pending = [], serveT = 0.6, drains = 0, paused = false, hintT = 6, started = false; // pending: timers for extra balls still to pop up
+  let banner = null, wordT = 0; // banner: { text, t } shown after a power-up; wordT: short delay before the letters reset
+  const PAUSE = { x: W - 30, y: -26, r: 22 }; // the HUD lives in the top corners, outside the arch
+  let state = 'play', ballsLeft = GOAL.balls, endT = 0, celebT = 0, clock = 0; // state: play | won | lost
+  const particles = [];
+
+  function burst(x, y, n, speed, colors) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * 7, v = speed * (0.4 + Math.random() * 0.6);
+      particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - speed * 0.3, life: 0.5 + Math.random() * 0.5, c: colors[i % colors.length] });
+    }
+  }
+  function hitCage(b) {
+    if (state !== 'play' || cage.cool > 0 || (b && b.cageT > 0)) return;   // one hit per half second, and the same ball cannot score again for ballCool seconds: a ball shuttling between the cage and a mushroom scores once, not again and again
+    if (b) b.cageT = GOAL.ballCool;
+    cage.cool = GOAL.hitCool; cage.hp = Math.max(0, cage.hp - GOAL.damage); cage.worry = 1.1; cage.hits++; helpIdle = 0; helpT = Math.min(helpT, HELP.fade);
+    { const fr = cage.hp / GOAL.hp, every = fr > 0.66 ? TWITCH.every[0] : fr > 0.33 ? TWITCH.every[1] : TWITCH.every[2]; if (cage.hits % every === 0) cage.tw = { kind: ['ear', 'eye', 'shift'][cage.twN++ % 3], t: 0 }; }
+    burst(b.x, b.y, 8, 220, ['#e6b73e', '#c99a62', '#fff0b0']);
+    if (cage.hp <= 0) { state = 'won'; celebT = 0; balls.length = 0; pending.length = 0; burst(cage.x, cage.y, 50, 420, ['#e6b73e', '#f2a33a', '#fff0b0', '#d9453b', '#8fd18f']); }
+  }
+  // the last ball in play drained: one of the three is gone, and the lit letters go out
+  function loseBall() {
+    if (state !== 'play') return;
+    ballsLeft--; serveT = 0.9; resetLetters();
+    if (ballsLeft <= 0) { state = 'lost'; endT = 0; }
+  }
+  function restart() {
+    animals = []; HERD.wait = HERD.first; HERD.force = null; FROG.act = -1; FROG.cool = 0; FROG.tgt = null; cage.hp = GOAL.hp; cage.pulse = 0; cage.hits = 0; cage.worry = 0; cage.tw = null; helpT = helpDur = HELP.show; helpIdle = 0; state = 'play'; ballsLeft = GOAL.balls; balls = []; pending = []; serveT = 0.6; particles.length = 0;
+    resetLetters(); banner = null;
+    flippers.forEach(f => { f.held = false; f.hold = 0; });
+  }
+
+  function spawn() {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    balls.push({ x: W / 2, y: FL.pivotY + 26, vx: dir * (POPUP.drift[0] + Math.random() * (POPUP.drift[1] - POPUP.drift[0])), vy: POPUP.vy, ghost: true, age: 0, still: 0, tcool: 0 });
+  }
+
+  function resetLetters() { flowers.forEach(f => { f.lit = false; f.bloom = 0; }); wordT = 0; }
+  function lightFlower(f) {
+    if (f.lit || wordT > 0) return;
+    f.lit = true;
+    burst(f.x, f.y, 10, 200, [f.color, '#fff0b0']);
+    if (flowers.every(o => o.lit)) { wordT = 1.4; givePowerup(POWERUPS[Math.floor(Math.random() * POWERUPS.length)]); }
+  }
+  function givePowerup(kind) {
+    if (kind === 'multiball') {
+      for (let i = 0; i < MULTIBALL_EXTRA; i++) pending.push(0.3 + i * 0.35);
+      banner = { text: 'MULTIBALL!', t: 1.6 };
+    }
+    burst(PANEL.x, PANEL.y, 40, 380, FLOWER_COLORS);
+  }
+
+  // ---------- physics ----------
+  let curDt = DT; // length of the substep being simulated
+  // `kicker` (optional): a slingshot, whose face throws the ball away when hit with some speed
+  function collideSeg(b, ax, ay, bx, by, kicker) {
+    const dx = bx - ax, dy = by - ay;
+    let t = ((b.x - ax) * dx + (b.y - ay) * dy) / (dx * dx + dy * dy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    let nx = b.x - (ax + dx * t), ny = b.y - (ay + dy * t);
+    const d2 = nx * nx + ny * ny;
+    if (d2 >= R * R) return;
+    const d = Math.sqrt(d2) || 1e-4;
+    nx /= d; ny /= d;
+    b.x += nx * (R - d); b.y += ny * (R - d);
+    const vn = b.vx * nx + b.vy * ny;
+    { const k = ROLL_FRICTION * curDt; b.vx -= (b.vx - vn * nx) * k; b.vy -= (b.vy - vn * ny) * k; } // rolling friction: sliding along a surface slows the ball a little
+    if (vn < 0) {
+      if (kicker && -vn > SLING_MIN_HIT && kicker.cool <= 0) {
+        // a modest push up and in: the face normal tilted upward by SLING_LIFT
+        const out = Math.max(-vn * 0.4, kicker.kick || SLING_KICK);
+        let kx = nx, ky = ny - (kicker.lift == null ? SLING_LIFT : kicker.lift); const kl = Math.hypot(kx, ky); kx /= kl; ky /= kl;
+        const tx = b.vx - vn * nx, ty = b.vy - vn * ny;
+        { const sl = kicker.slide == null ? SLING_SLIDE : kicker.slide; b.vx = tx * sl + kx * out; b.vy = ty * sl + ky * out; }
+        kicker.pulse = 1; kicker.cool = SLING_COOL;
+      } else {
+        const e = kicker ? (-vn > 120 ? 0.2 : 0) : (-vn > 60 ? WALL_E : 0);
+        b.vx -= (1 + e) * vn * nx; b.vy -= (1 + e) * vn * ny;
+      }
+    }
+  }
+
+  // round obstacle: a bumper (kick > 0) throws the ball away; a stump just bounces it
+  // returns true when the ball actually hit it
+  function collideCircle(b, c, kick) {
+    const dx = b.x - c.x, dy = b.y - c.y, minD = R + c.r;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= minD * minD) return false;
+    const d = Math.sqrt(d2) || 1e-4, nx = dx / d, ny = dy / d;
+    b.x += nx * (minD - d); b.y += ny * (minD - d);
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn >= 0) return false;
+    if (kick) {
+      const out = Math.max(-vn * 0.8, kick);
+      b.vx += (out - vn) * nx; b.vy += (out - vn) * ny;
+      c.pulse = 1;
+    } else {
+      b.vx -= (1 + STUMP_E) * vn * nx; b.vy -= (1 + STUMP_E) * vn * ny;
+    }
+    return true;
+  }
+
+  // Mushroom bumper: the collision is the drawn cap, a flat ellipse (about 58 wide, 34 tall), not a round disc. A ball coming
+  // from below meets the underside of the cap and glances off its sides instead of always dropping straight back down.
+  function bumperShape(o) { // the cap ellipse, tilted about the mushroom's foot (drawBumper tilts the picture the same way)
+    const k = o.r / 24, t = o.tilt || 0, d = 27.7 * k;
+    return { a: o.r + 1, c: o.r * 0.6, cx: o.x + d * Math.sin(t), cy: o.y + 20 * k - d * Math.cos(t), t };
+  }
+  function collideBumper(b, o, kick) {
+    const { a, c, cx, cy, t } = bumperShape(o), cs = Math.cos(t), sn = Math.sin(t), ddx = b.x - cx, ddy = b.y - cy;
+    const px = ddx * cs + ddy * sn, py = -ddx * sn + ddy * cs;   // ball position in the cap's own (tilted) frame
+    const sx = px < 0 ? -1 : 1, sy = py < 0 ? -1 : 1, ax = Math.abs(px), ay = Math.abs(py);
+    let tx = 0.7071, ty = 0.7071;
+    for (let i = 0; i < 5; i++) { // closest point on the ellipse (iterative)
+      const ex = (a * a - c * c) * tx * tx * tx / a, ey = (c * c - a * a) * ty * ty * ty / c;
+      const rl = Math.hypot(a * tx - ex, c * ty - ey), qx0 = ax - ex, qy0 = ay - ey, ql = Math.hypot(qx0, qy0) || 1e-6;
+      tx = Math.min(1, Math.max(0, (qx0 / ql * rl + ex) / a)); ty = Math.min(1, Math.max(0, (qy0 / ql * rl + ey) / c));
+      const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+    }
+    const qx = sx * a * tx, qy = sy * c * ty;
+    let nx = qx / (a * a), ny = qy / (c * c); const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;   // outward normal
+    const sd = (px - qx) * nx + (py - qy) * ny;                                                         // signed distance (negative = centre inside)
+    if (sd >= R) return false;
+    { const wx = nx * cs - ny * sn, wy = nx * sn + ny * cs; nx = wx; ny = wy; }   // normal back to table coordinates
+    b.x += nx * (R - sd); b.y += ny * (R - sd);
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn >= 0) return false;
+    const out = Math.max(-vn * BUMPER_E, kick);
+    b.vx += (out - vn) * nx; b.vy += (out - vn) * ny - out * BUMPER_LIFT;   // the kick leans upward: a mushroom pops a ball up the table, not down toward the drain
+    o.pulse = 1;
+    return true;
+  }
+
+  function tipOf(f, a) { return [f.px + f.s * Math.cos(a) * f.len, f.py + Math.sin(a) * f.len]; }
+
+  function updateFlipper(f, dt) {
+    if (f.hold > 0) f.hold -= dt;
+    const up = f.held || f.hold > 0;
+    const target = up ? f.up : f.rest;
+    const speed = up ? FL.wUp : FL.wDown;
+    const old = f.a;
+    const dA = target - f.a;
+    const step = Math.sign(dA) * Math.min(Math.abs(dA), speed * dt);
+    f.a += step;
+    f.w = (f.a - old) / dt;
+  }
+
+  function collideFlipper(b, f) {
+    const [tx, ty] = tipOf(f, f.a);
+    const dx = tx - f.px, dy = ty - f.py;
+    let t = ((b.x - f.px) * dx + (b.y - f.py) * dy) / (dx * dx + dy * dy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const cx = f.px + dx * t, cy = f.py + dy * t;
+    const rf = FL.r0 + (FL.r1 - FL.r0) * t;
+    let nx = b.x - cx, ny = b.y - cy;
+    const d2 = nx * nx + ny * ny, minD = R + rf;
+    if (d2 >= minD * minD) return;
+    const d = Math.sqrt(d2) || 1e-4;
+    nx /= d; ny /= d;
+    b.x += nx * (minD - d); b.y += ny * (minD - d);
+    // velocity of the flipper surface at the contact point
+    // contact surface never moves slower than kickRad * length while swinging, so hits near the pivot still launch
+    const rad = Math.max(t, Math.abs(f.w) > 1 ? FL.kickRad : 0) * f.len * f.power;
+    const fvx = rad * f.w * (-f.s * Math.sin(f.a));
+    const fvy = rad * f.w * Math.cos(f.a);
+    const vn = (b.vx - fvx) * nx + (b.vy - fvy) * ny;
+    const under = f.upper && ny > 0.25 && Math.abs(f.w) < 1;   // a ball under a resting upper flipper: the underside is shaped to take the bounce out, so the ball slides off along it instead of dropping straight back
+    if (vn < 0) {
+      const e = under ? 0 : Math.abs(f.w) > 1 ? 0.3 : (-vn > 60 ? 0.25 : 0);
+      b.vx -= (1 + e) * vn * nx; b.vy -= (1 + e) * vn * ny;
+      if (Math.abs(f.w) > 1) { const sp = Math.hypot(b.vx, b.vy); const cap = FLIP_CAP * (FLIP_CAP_BASE + (1 - FLIP_CAP_BASE) * t * t); if (sp > cap) { b.vx *= cap / sp; b.vy *= cap / sp; } }
+    }
+    // rolling resistance on a resting flipper, so the ball is easier to catch
+    if (Math.abs(f.w) < 1 && !under) { const k = 1 - FL.roll * curDt; b.vx *= k; b.vy *= k; }
+  }
+
+  // One physics step. It is cut into smaller substeps so nothing (ball or flipper tip) moves more than MAX_MOVE per substep:
+  // the ball can never skip through a wall, post, bumper, flipper or gate.
+  function step(dt) {
+    let fast = 0;
+    for (const b of balls) fast = Math.max(fast, Math.hypot(b.vx, b.vy));
+    if (flippers.some(f => Math.abs(f.w) > 1 || f.held)) fast += FL.wUp * FL.len;
+    const n = Math.min(MAX_SUBSTEPS, Math.max(1, Math.ceil(fast * dt / MAX_MOVE)));
+    for (let i = 0; i < n; i++) stepSub(dt / n);
+  }
+  function stepSub(dt) {
+    curDt = dt;
+    for (const f of flippers) updateFlipper(f, dt);
+    for (const o of bumpers) o.pulse = Math.max(0, o.pulse - dt * 4);
+    for (const o of posts) { o.pulse = Math.max(0, o.pulse - dt * 5); o.cool -= dt; }
+    for (const o of obstacles) o.pulse = Math.max(0, o.pulse - dt * 4);
+    for (const o of portals) o.pulse = Math.max(0, o.pulse - dt * 3);
+    for (const o of ARROWS) o.pulse = Math.max(0, o.pulse - dt * 3);
+    stepHerd(dt); for (const an of animals) an.bounced = Math.max(0, (an.bounced || 0) - dt * 5);
+    if (FROG.cool > 0) FROG.cool -= dt;
+    if (FROG.act >= 0) {
+      FROG.act += dt;
+      if (!FROG.pushed && FROG.act >= FROG.hit) { // the headbutt: a gentle push of FROG.speed in a random direction across a wide upward arc (never down, never aimed)
+        FROG.pushed = true; const b = FROG.tgt;
+        if (b && balls.includes(b) && !b.pipe && inPool(b.x, b.y, 1.2)) {
+          const th = (Math.random() * 2 - 1) * FROG.arc; b.vx = Math.sin(th) * FROG.speed; b.vy = -Math.cos(th) * FROG.speed; FROG.count++; FROG.log.push(th); if (FROG.log.length > 600) FROG.log.shift();
+          burst(b.x, b.y, 8, 150, ['#9fe27c', '#fff6b8', '#cfeeff']);
+        }
+      }
+      if (FROG.act >= FROG.dur) { FROG.act = -1; FROG.cool = FROG.coolT; FROG.tgt = null; }
+    }
+    for (const f of flowers) f.bloom = f.lit ? Math.min(1, f.bloom + dt * 4) : Math.max(0, f.bloom - dt * 6);
+    cage.pulse = Math.max(0, cage.pulse - dt * 4);
+    cage.cool -= dt; cage.worry = Math.max(0, cage.worry - dt); if (cage.tw && (cage.tw.t += dt) >= TWITCH.dur) cage.tw = null;
+    if (wordT > 0) { wordT -= dt; if (wordT <= 0) resetLetters(); }
+    if (state !== 'play') return;
+    if (helpT > 0) helpT -= dt; helpIdle += dt; if (helpIdle >= HELP.idle) { helpIdle = 0; helpT = helpDur = HELP.again; }   // the hint comes back if the lion has not been hit for a while
+    // extra balls from a multiball pop up one after another
+    for (let i = pending.length - 1; i >= 0; i--) { pending[i] -= dt; if (pending[i] <= 0) { pending.splice(i, 1); spawn(); } }
+    if (!balls.length && !pending.length) { serveT -= dt; if (serveT <= 0) spawn(); return; }
+    const drained = [];
+    for (const b of balls.slice()) {
+      if (state !== 'play') break;
+      if (stepBall(b, dt) === 'drain') drained.push(b);
+    }
+    if (drained.length) {
+      balls = balls.filter(b => !drained.includes(b)); drains += drained.length;
+      if (!balls.length && !pending.length) loseBall(); // only the last ball in play costs one of the three
+    }
+  }
+
+  // one ball for one step; returns 'drain' when it fell out of the bottom
+  function stepBall(b, dt) {
+    b.age += dt; b.tcool -= dt; if (b.arrT) for (const k in b.arrT) b.arrT[k] -= dt; if (b.gateT > 0) b.gateT -= dt; if (b.cageT > 0) b.cageT -= dt; if (b.gateLock > 0) b.gateLock -= dt;
+    if (b.pipe) { // inside a gate for a moment, then out of the other one, going the same way it went in
+      b.pipe.t -= dt;
+      if (b.pipe.t <= 0) {
+        const o = b.pipe.to, sp = Math.min(MAX_SPEED, Math.max(TUNNEL.minSpeed, b.pipe.sp * TUNNEL.keep)), l = Math.hypot(b.pipe.dx, b.pipe.dy);
+        let ex = l > 1 ? b.pipe.dx / l : 0, ey = l > 1 ? b.pipe.dy / l : -1;
+        { const side = Math.sign(ex) || (o.x < W / 2 ? 1 : -1), d = side < 0 ? o.exitL : o.exitR; ex = d[0]; ey = d[1]; }   // the side is kept; the direction is this gate's fixed one
+        b.vx = ex * sp; b.vy = ey * sp;
+        b.x = o.x + ex * 6; b.y = o.y + ey * 6;  // pops out a little ahead of the gate centre
+        b.pipe = null; b.skip = o; b.gateLock = TUNNEL.lockAny; b.tcool = Math.max(TUNNEL.cool, TUNNEL.lockSame); o.pulse = 1; burst(o.x, o.y, 16, 300, LEAF);
+      }
+      return;
+    }
+    const drag = 1 - AIR_DRAG * dt; b.vx *= drag; b.vy *= drag;
+    b.vy += (b.vy < 0 ? G_UP : G) * dt;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    for (const s of segs) collideSeg(b, s[0], s[1], s[2], s[3]);
+    b.wet = inPool(b.x, b.y);   // only the pool matters, and only to wake the frog: the ball rolls through the water freely (the river is pure scenery)
+    if (!b.ghost && b.wet && FROG.act < 0 && FROG.cool <= 0) { FROG.act = 0; FROG.pushed = false; FROG.tgt = b; const dx = b.x - FROG.x, dy = b.y - FROG.y, l = Math.hypot(dx, dy) || 1; FROG.lx = dx / l; FROG.ly = dy / l; }   // the frog spots a ball
+    if (b.ghost) { if (b.y < FL.pivotY - 70 || b.age > 2) b.ghost = false; }
+    else for (const f of flippers) collideFlipper(b, f);
+    for (const o of bumpers) collideBumper(b, o, BUMPER_KICK);
+    for (const o of obstacles) if (collideCircle(b, o, 0)) o.pulse = 1;
+    if (collideCircle(b, cage, CAGE_KICK)) { hitCage(b); if (state !== 'play') return; }
+    if (!b.ghost) collideAnimals(b, dt);
+    if (!b.ghost) { // a real floor arrow gives a ball that is already heading roughly its way a gentle push along itself
+      const sp0 = Math.hypot(b.vx, b.vy);
+      if (sp0 > 40) ARROWS.forEach((ar, i) => {
+        if (!ar.real || (b.arrT && b.arrT[i] > 0) || Math.hypot(b.x - ar.x, b.y - ar.y) >= ARROW.r) return;
+        const dx = Math.cos(ar.a), dy = Math.sin(ar.a);
+        if ((b.vx * dx + b.vy * dy) / sp0 <= ARROW.align) return;
+        b.vx += dx * sp0 * ARROW.boost; b.vy += dy * sp0 * ARROW.boost;
+        const sp1 = Math.hypot(b.vx, b.vy); if (sp1 > MAX_SPEED) { b.vx *= MAX_SPEED / sp1; b.vy *= MAX_SPEED / sp1; }
+        (b.arrT || (b.arrT = {}))[i] = ARROW.cool; ar.pulse = 1; arrowHits++;
+      });
+    }
+    if (!b.ghost) for (const f of flowers) if (!f.lit && Math.hypot(b.x - f.x, b.y - f.y) < f.r + R * 0.6) lightFlower(f);
+    if (!b.ghost) {
+      portals.forEach((t, i) => {
+        if (b.pipe || b.gateLock > 0 || (b.skip === t && b.tcool > 0)) return; // the gate that just released this ball (and, for a while, every gate) ignores it
+        if (b.gateT > 0 && b.gateUses >= TUNNEL.maxUses) return;  // a ball that has used the gates twice in a row cannot ping-pong any more
+        if (Math.hypot(b.x - t.x, b.y - t.y) < t.r) { b.gateUses = (b.gateT > 0 ? b.gateUses : 0) + 1; b.gateT = TUNNEL.window; b.pipe = { t: TUNNEL.time, to: portals[1 - i], dx: b.vx, dy: b.vy, sp: Math.hypot(b.vx, b.vy) }; b.vx = b.vy = 0; t.pulse = 1; burst(t.x, t.y, 12, 200, LEAF); }
+      });
+      if (b.pipe) return;
+    }
+    for (const o of posts) { // the outline, segment by segment; only the long face (segment 1) kicks (gently); the rest just bounce
+      const Q = o.pts, n = Q.length;
+      for (let k = 0; k < n; k++) { const a = Q[k], c = Q[(k + 1) % n]; collideSeg(b, a[0], a[1], c[0], c[1], k === 1 ? o : undefined); }
+    }
+    const sp = Math.hypot(b.vx, b.vy);
+    // a ball that sits almost still for ~1s gets a small pop out of any corner
+    b.still = sp < 25 && !b.ghost ? b.still + dt : 0;
+    if (b.still > 0.9) { b.still = 0; b.vy = -330; b.vx = (b.x < W / 2 ? 1 : -1) * 90; }
+    if (sp > MAX_SPEED) { b.vx *= MAX_SPEED / sp; b.vy *= MAX_SPEED / sp; }
+    if (b.y > H + 10 && !b.ghost) return 'drain';
+  }
+
+  // ---------- input ----------
+  const canvas = document.getElementById('c'), mainCtx = canvas.getContext('2d');
+  // Faked tilt: the whole table is drawn flat into `flat` (physics stays flat 2D), then squeezed onto the screen row by row.
+  const flat = document.createElement('canvas'), fctx = flat.getContext('2d');
+  let ctx = fctx; // all table drawing goes to the flat canvas
+  let scale = 1, RS = 1, top0 = 0, dpr = 1, tableBg = null, screenBg = null;
+  // CAMERA: the top edge of the table is drawn at TILT.top of the bottom width (must stay >= 0.7)
+  const MX = 4, MY = 10;            // margins around the table inside the flat canvas (the wooden rim lives here); small MX = the table fills the screen width
+  const HT = H + TOPADD, OY = TOPADD + MY; // total table height, and where table row 0 sits in the flat canvas
+  const TILT = { top: 0.76, strip: 4 };
+  const TA = 1 / TILT.top - 1;
+  const projS = y => 1 / (1 + TA - TA * (y + TOPADD) / HT);                                   // horizontal and vertical scale at table row y
+  const projY = y => (HT / TA) * (Math.log(1 + TA) - Math.log(1 + TA - TA * (y + TOPADD) / HT)); // screen height of everything above row y
+  const toScreen = (x, y) => [innerWidth / 2 + (x - W / 2) * scale * projS(y), top0 + (projY(y) - projY(-OY)) * scale];
+  const touches = new Map(); // pointerId -> flipper index
+
+  function setFlip(i, down) {
+    for (const f of flippers) {
+      if (f.side !== i) continue;
+      if (down) { f.held = true; f.hold = FL.minHold; started = true; }
+      else f.held = false;
+    }
+  }
+  function togglePause(v) { paused = v; }
+  // the win / lose screen can be dismissed a moment after it appears, so a stray tap does not skip it
+  const endReady = () => (state === 'lost' && endT > 0.6) || (state === 'won' && celebT > GOAL.celebrate + 0.5);
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    if (paused) { togglePause(false); return; }
+    if (state !== 'play') { if (endReady()) restart(); return; }
+    const [px, py] = toScreen(PAUSE.x, PAUSE.y);
+    if (Math.hypot(e.clientX - px, e.clientY - py) < Math.max(26, (PAUSE.r + 10) * scale * projS(PAUSE.y))) { togglePause(true); return; }
+    const i = e.clientX < innerWidth / 2 ? 0 : 1;
+    touches.set(e.pointerId, i);
+    setFlip(i, true);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  // Every touch is tracked by its own pointer id. Whatever happens to a finger (lifted, slid off its half, cancelled by the phone,
+  // capture lost), its flipper drops. As a last safety net the flippers are re-synced with the live touches every frame.
+  const release = e => {
+    if (!touches.has(e.pointerId)) return;
+    const i = touches.get(e.pointerId);
+    touches.delete(e.pointerId);
+    if (![...touches.values()].includes(i) && !keysDown[i].size) setFlip(i, false);
+  };
+  const releaseAll = () => { touches.clear(); keysDown[0].clear(); keysDown[1].clear(); flippers.forEach(f => { f.held = false; }); };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) { canvas.addEventListener(type, release); addEventListener(type, release, true); }
+  addEventListener('touchend', e => { if (!e.touches.length) releaseAll(); }, true);
+  addEventListener('touchcancel', e => { if (!e.touches.length) releaseAll(); }, true);
+  addEventListener('blur', releaseAll); addEventListener('pagehide', releaseAll);
+  canvas.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && e.buttons === 0) release(e); }); // mouse button let go outside the window
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  function syncFlippers() {
+    for (const f of flippers) {
+      const want = [...touches.values()].includes(f.side) || keysDown[f.side].size > 0;
+      if (f.held && !want) f.held = false;
+    }
+  }
+
+  // keyboard: left / right arrow keys (also Z and / ). P or Esc pauses.
+  const keyL = new Set(['ArrowLeft', 'KeyZ', 'KeyA']), keyR = new Set(['ArrowRight', 'Slash', 'KeyL', 'KeyD']);
+  const keyName = { ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight' };
+  const codeOf = e => e.code || keyName[e.key] || e.key;
+  const keysDown = [new Set(), new Set()];
+  function onKey(e, down) {
+    const c = codeOf(e), side = keyL.has(c) ? 0 : keyR.has(c) ? 1 : -1;
+    if (side >= 0 || c === 'KeyP' || c === 'Escape' || c === 'Space') e.preventDefault(); // stop arrows scrolling the page
+    if (down) {
+      if (e.repeat) return;
+      if (c === 'KeyP' || c === 'Escape') { togglePause(!paused); return; }
+      if (paused) togglePause(false);
+      if (state !== 'play') { if (endReady()) restart(); return; }
+      if (side >= 0) { keysDown[side].add(c); setFlip(side, true); }
+    } else if (side >= 0) {
+      keysDown[side].delete(c);
+      if (!keysDown[side].size && ![...touches.values()].includes(side)) setFlip(side, false);
+    }
+  }
+  addEventListener('keydown', e => onKey(e, true), true);
+  addEventListener('keyup', e => onKey(e, false), true);
+  // make sure the page has keyboard focus (matters when shown inside a frame)
+  canvas.tabIndex = 0; canvas.style.outline = 'none';
+  const grabFocus = () => { try { window.focus(); canvas.focus({ preventScroll: true }); } catch (_) {} };
+  grabFocus(); addEventListener('pointerdown', grabFocus, true); addEventListener('load', grabFocus);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { paused = true; touches.clear(); flippers.forEach(f => f.held = false); } });
+
+  function resize() {
+    dpr = Math.min(devicePixelRatio || 1, 2);
+    const w = innerWidth, h = innerHeight;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    const span = projY(H + MY) - projY(-OY);               // screen height of the tilted table, in table units
+    const bm = Math.max(10, h * 0.03);                      // the table sits near the bottom of the screen: the extra room goes to the top
+    scale = Math.min(w / (W + 2 * MX), (h - bm) / span);
+    top0 = h - bm - span * scale;
+    RS = scale * dpr;                                      // flat canvas resolution: bottom row is 1:1 with the screen
+    flat.width = Math.round((W + 2 * MX) * RS); flat.height = Math.round((HT + 2 * MY) * RS);
+    tableBg = null; screenBg = null; // the static scene is rebuilt at the new size
+  }
+  // squeeze the flat table onto the screen in thin horizontal strips: rows further up are narrower and shorter
+  function project() {
+    const mc = mainCtx, k = RS, base = projY(-OY), cx = canvas.width / 2, y0 = top0 * dpr, st = TILT.strip;
+    mc.setTransform(1, 0, 0, 1, 0, 0);
+    mc.drawImage(screenBg, 0, 0);
+    let top = Math.round(y0);                                         // strip edges land on whole pixels, so no seams and no double-blended overlap
+    for (let sy = 0; sy < flat.height; sy += st) {
+      const hh = Math.min(st, flat.height - sy), ya = sy / RS - OY, yb = (sy + hh) / RS - OY;
+      const bottom = Math.round(y0 + (projY(yb) - base) * k), dw = flat.width * projS((ya + yb) / 2);
+      if (bottom > top) { mc.drawImage(flat, 0, sy, flat.width, hh, cx - dw / 2, top, dw, bottom - top); top = bottom; }
+    }
+  }
+  function buildScreenBg() { // everything outside the table: sky and clouds, then the rock face with the waterfall and the channel; drawn once per resize
+    screenBg = document.createElement('canvas'); screenBg.width = canvas.width; screenBg.height = canvas.height;
+    const real = ctx; ctx = screenBg.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = innerWidth, h = innerHeight, sg = ctx.createLinearGradient(0, 0, 0, h); sg.addColorStop(0, '#76c3ee'); sg.addColorStop(1, '#d9f3ff');
+    ctx.fillStyle = sg; ctx.fillRect(0, 0, w, h);
+    for (const [fx, fy, s] of [[0.1, 0.05, 1.1], [0.86, 0.11, 0.9], [0.97, 0.38, 1.1], [0.12, 0.93, 1.1], [0.9, 0.9, 1]]) cloud(fx * w, fy * h, s * Math.max(0.8, scale));   // clouds first, so none ever covers the rock or the water
+    drawCliff(); drawRiverOutside();
+    ctx = real;
+  }
+  addEventListener('resize', resize);
+  // The rock face and waterfall: scenery OUTSIDE the table frame, top left. A three-quarter view: stepped ledges, each a pale top and a darker front wall, a grassy top with moss and stones.
+  // The water leaves the top as ONE strip, falls down the face and lands in a soft splash. Drawn in screen space from table coordinates; no collision, the ball never goes there.
+  const WF = { x0: -9, x1: 9, top: -118, foot: 98 };   // the water strip (table units), and where it lands
+  function drawCliff() {
+    const P = (x, y) => toScreen(x, y), sz = y => scale * projS(y);
+    const poly = pts => { ctx.beginPath(); pts.forEach((p, i) => { const q = P(p[0], p[1]); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); ctx.closePath(); };
+    const L = -300, tiers = [{ top: -156, lip: -124, base: -66, right: 17, grass: true }, { top: -66, lip: -50, base: 0, right: 19 }, { top: 0, lip: 14, base: 58, right: 21 }, { top: 58, lip: 70, base: 98, right: 17 }];
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    tiers.forEach((t, ti) => {
+      const wa = P(0, t.lip), wb = P(0, t.base), wg = ctx.createLinearGradient(0, wa[1], 0, wb[1]); wg.addColorStop(0, ['#b9c0cf', '#bcc3d2', '#b4bccd', '#aab3c6'][ti]); wg.addColorStop(1, '#6e7a94');
+      poly([[L, t.lip], [t.right, t.lip], [t.right, t.base], [L, t.base]]); ctx.fillStyle = wg; ctx.fill();
+      ctx.save(); poly([[L, t.lip], [t.right, t.lip], [t.right, t.base], [L, t.base]]); ctx.clip();   // blocks: mortar lines and cracks
+      ctx.strokeStyle = 'rgba(31,42,74,0.34)'; ctx.lineWidth = 1.7; const rows = 2, hh = (t.base - t.lip) / rows;
+      for (let r = 1; r < rows; r++) { const a = P(L, t.lip + hh * r), b = P(t.right, t.lip + hh * r + (ti % 2 ? 2 : -2)); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+      for (let r = 0; r < rows; r++) for (let x = t.right - 10 - (r % 2) * 14 - ti * 5; x > -130; x -= 30 + ((x * 7 + ti * 3) % 9)) { const a = P(x, t.lip + hh * r), b = P(x + 1.5, t.lip + hh * (r + 1)); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+      ctx.fillStyle = 'rgba(255,255,255,0.12)'; poly([[L, t.lip], [t.right, t.lip], [t.right, t.lip + 7], [L, t.lip + 7]]); ctx.fill();
+      ctx.restore();
+      poly([[L, t.lip], [t.right, t.lip], [t.right, t.base], [L, t.base]]); ctx.lineWidth = 3; ctx.strokeStyle = C.line; ctx.stroke();
+      const ta = P(0, t.top), tb = P(0, t.lip), tg = ctx.createLinearGradient(0, ta[1], 0, tb[1]);   // the top surface
+      if (t.grass) { tg.addColorStop(0, '#b4ec7a'); tg.addColorStop(1, '#79cc5c'); } else { tg.addColorStop(0, '#e9edf3'); tg.addColorStop(1, '#cfd6e2'); }
+      poly([[L, t.top], [t.right, t.top], [t.right, t.lip], [L, t.lip]]); ctx.fillStyle = tg; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = t.grass ? OUTG : C.line; ctx.stroke();
+      for (let x = t.right - 14; x > -110; x -= 24 + ((x * 5 + ti) % 11)) { const q = P(x, t.lip - 2), k = sz(t.lip); blob(q[0], q[1], 10 * k, 4.6 * k, C.leaf, 1.6 * k); }   // moss along the lip
+      for (const sx of [-70 - ti * 11, -22 + ti * 6]) { const q = P(sx, (t.top + t.lip) / 2 + 1), k = sz(t.top), r = (5 + (ti % 2) * 2) * k; ctx.fillStyle = 'rgba(31,42,74,0.16)'; ctx.beginPath(); ctx.ellipse(q[0] + 1.2 * k, q[1] + 2 * k, r * 1.15, r * 0.7, 0, 0, 7); ctx.fill(); ctx.fillStyle = vgrad(q[1] - r, q[1] + r, ['#e6eaf0', '#bcc4d0', '#8e98a6']); ctx.beginPath(); ctx.ellipse(q[0], q[1], r, r * 0.68, 0, 0, 7); ctx.fill(); stroke(1.5 * k, 'rgba(31,42,74,0.6)'); }
+    });
+    { const q = P(-48, -138), k = sz(-138); for (const [dx, dy, r] of [[-12, 0, 9], [0, -4, 11], [13, 1, 8.5]]) blob(q[0] + dx * k, q[1] + dy * k, r * k, r * 0.85 * k, C.leaf, 1.8 * k, true); }   // a little shrub on the grassy top
+    // the falling water: ONE strip from the top down to the splash, no outline across it (only thin edges down the two sides)
+    const n0 = P(WF.x0 - 5, WF.top - 2), n1 = P(WF.x1 + 5, WF.foot); ctx.fillStyle = 'rgba(31,42,74,0.22)'; ctx.fillRect(n0[0], n0[1], n1[0] - n0[0], n1[1] - n0[1]);   // a darker recess behind it
+    const t0 = P(WF.x0, WF.top), t1 = P(WF.x1, WF.top), f0 = P(WF.x0 - 2, WF.foot), f1 = P(WF.x1 + 2, WF.foot), wg = ctx.createLinearGradient(0, t0[1], 0, f0[1]); wg.addColorStop(0, '#d2f8fb'); wg.addColorStop(0.5, '#9fe8f2'); wg.addColorStop(1, '#6fd3e6');
+    ctx.beginPath(); ctx.moveTo(t0[0], t0[1]); ctx.lineTo(t1[0], t1[1]); ctx.lineTo(f1[0], f1[1]); ctx.lineTo(f0[0], f0[1]); ctx.closePath(); ctx.fillStyle = wg; ctx.fill();
+    ctx.strokeStyle = 'rgba(31,42,74,0.7)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(t0[0], t0[1]); ctx.lineTo(f0[0], f0[1]); ctx.moveTo(t1[0], t1[1]); ctx.lineTo(f1[0], f1[1]); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 1.5; for (const f of [0.3, 0.55, 0.78]) { const u = P(WF.x0 + (WF.x1 - WF.x0) * f, WF.top + 8), v = P(WF.x0 + (WF.x1 - WF.x0) * f, WF.foot - 6); ctx.beginPath(); ctx.moveTo(u[0], u[1]); ctx.lineTo(v[0], v[1]); ctx.stroke(); }
+    for (const t of tiers) { const q = P(0, t.lip + 2), k = sz(t.lip); ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.beginPath(); ctx.ellipse(q[0], q[1], 13 * k, 3.4 * k, 0, 0, 7); ctx.fill(); }   // foam where it spills over each ledge
+    // the splash: a soft pool and foam where it lands, then the channel carries it on
+    const pc = P(0, WF.foot + 8), k = sz(WF.foot);
+    ctx.fillStyle = '#7fdcea'; ctx.beginPath(); ctx.ellipse(pc[0], pc[1], 26 * k, 10 * k, 0, 0, 7); ctx.fill(); stroke(2.4);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.beginPath(); ctx.ellipse(pc[0], pc[1] - 3 * k, 17 * k, 4.4 * k, 0, 0, 7); ctx.fill();
+    for (const [dx, dy, r] of [[-14, -3, 2.4], [12, -1, 2.8], [-5, 4, 2], [6, 5, 2.4]]) { ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.beginPath(); ctx.arc(pc[0] + dx * k, pc[1] + dy * k, r * k, 0, 7); ctx.fill(); }
+  }
+  function drawRiverOutside() { // the channel that carries the water from the splash down the outside of the wall, to where it comes in through the wall
+    const P = (x, y) => toScreen(x, y), sz = y => scale * projS(y);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (const pts of [riverFall, riverExit]) for (const [col, extra, frac] of [['#cfa56e', 13, 1], [C.line, 4.5, 1], ['#7fdcea', 0, 1], ['rgba(208,249,253,0.5)', 0, 0.42]]) {
+      ctx.strokeStyle = col;
+      for (let i = 1; i < pts.length; i++) { const a = P(pts[i - 1].x, pts[i - 1].y), b = P(pts[i].x, pts[i].y); ctx.lineWidth = Math.max(1, (2 * RIVER.hw * frac + extra * (frac < 1 ? 0 : 1)) * sz((pts[i].y + pts[i - 1].y) / 2)); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+    }
+  }
+  function drawWaterfallAnim() { // moving streaks in the falling water, and rings where it lands (after the table is projected; outside the table, so nothing covers it)
+    const mc = mainCtx, P = (x, y) => toScreen(x, y), k = scale * projS(40);
+    mc.save(); mc.setTransform(dpr, 0, 0, dpr, 0, 0); mc.lineCap = 'round';
+    for (let i = 0; i < 4; i++) {
+      const fx = WF.x0 + (WF.x1 - WF.x0) * (i + 0.5) / 4, u = P(fx, WF.top + 4), v = P(fx, WF.foot - 2);
+      mc.setLineDash([9, 24]); mc.lineDashOffset = -clock * (80 + i * 14); mc.strokeStyle = 'rgba(255,255,255,0.85)'; mc.lineWidth = 2.1 * k; mc.beginPath(); mc.moveTo(u[0], u[1]); mc.lineTo(v[0], v[1]); mc.stroke();
+    }
+    mc.setLineDash([]); const pc = P(0, WF.foot + 8), r0 = scale * projS(WF.foot);
+    for (const o of [0, 0.5]) { const t = (clock * 0.7 + o) % 1; mc.strokeStyle = 'rgba(255,255,255,' + 0.8 * (1 - t) + ')'; mc.lineWidth = 1.6; mc.beginPath(); mc.ellipse(pc[0], pc[1], r0 * (8 + 14 * t), r0 * (3 + 5 * t), 0, 0, 7); mc.stroke(); }
+    mc.restore();
+  }
+
+  function tablePath() {
+    ctx.beginPath();
+    ctx.moveTo(archPts[0][0], archPts[0][1]);
+    for (const p of archPts) ctx.lineTo(p[0], p[1]);
+    ctx.lineTo(wallR, H); ctx.lineTo(wallL, H);   // the floor runs all the way down: no sky under the flippers
+    ctx.closePath();
+  }
+
+  // ---------- rendering: one shared cartoon style ----------
+  // Every element is built from the same pieces: one palette family, one dark-blue outline, a soft gradient with a
+  // bright shine near the top, a darker rim at the bottom, and a flat soft shadow ellipse underneath.
+  const FONT = '"Baloo 2", system-ui, sans-serif';
+  try { document.fonts.load('800 24px "Baloo 2"'); document.fonts.load('600 16px "Baloo 2"'); } catch (_) {}
+  const C = {
+    line: '#1f2a4a',
+    leaf: ['#b4ec7a', '#79cc5c', '#4aa347'],
+    pine: ['#7fcf7e', '#3f9a5b', '#25694a'],
+    wood: ['#f4c07a', '#d08d4b', '#9a6035'],
+    bark: ['#b9824d', '#8a5a35', '#5c3a20'],
+    red: ['#ff8576', '#e04a3f', '#a82f2f'],
+    gold: ['#fff09a', '#ffc83d', '#c98a14'],
+    mane: ['#f0a047', '#cf6f22', '#8f4313'],
+    mane2: ['#ffd08a', '#f4a548', '#cf7a22'],
+    fur: ['#fff3c9', '#ffd47e', '#ecaa52'],
+    cream: ['#ffffff', '#fff3dc', '#f0d7a6'],
+    steel: ['#ffffff', '#e6eef9', '#a9bad6']
+  };
+  const BALL = ['#eef2f8', '#a9b8cd', '#68788f']; // the ball: a cooler, greyer metal than the white props
+
+  function stroke(lw, col) { ctx.lineWidth = lw; ctx.strokeStyle = col || C.line; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke(); }
+  function shadow(x, y, rx, ry, a) { ctx.fillStyle = 'rgba(20,45,40,' + (a || 0.26) + ')'; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 7); ctx.fill(); }
+  function shine(x, y, rx, ry, rot, a) { ctx.fillStyle = 'rgba(255,255,255,' + (a == null ? 0.7 : a) + ')'; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot == null ? -0.6 : rot, 0, 7); ctx.fill(); }
+  function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+  function vgrad(y0, y1, t) { const g = ctx.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, t[0]); g.addColorStop(0.5, t[1]); g.addColorStop(1, t[2]); return g; }
+  // glossy blob: light from the top-left, darker rim at the bottom, outline, optional shine
+  function blob(x, y, rx, ry, t, lw, sh) {
+    const g = ctx.createRadialGradient(x - rx * 0.3, y - ry * 0.4, Math.min(rx, ry) * 0.1, x, y, Math.max(rx, ry) * 1.08);
+    g.addColorStop(0, t[0]); g.addColorStop(0.55, t[1]); g.addColorStop(1, t[2]);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 7); ctx.fill();
+    if (lw) stroke(lw);
+    if (sh) shine(x - rx * 0.32, y - ry * 0.5, rx * 0.32, ry * 0.2, -0.5, 0.7);
+  }
+  const OUTG = '#2b6e3d';   // the soft darker-green outline of bushes and grass
+  function tuft(x, y, s) { // grass tuft: a fan of seven pointed leaves in two greens (darker ones behind, lighter ones in front)
+    const k = s * 0.85;
+    for (const pass of [0, 1]) for (let i = 0; i < 7; i++) {
+      if ((i % 2 === 0 ? 0 : 1) !== pass) continue;
+      const u = i - 3, ang = u * 0.3, h = (14 - Math.abs(u) * 1.7) * k, bx = x + u * 1.4 * k, tx = bx + Math.sin(ang) * h, ty = y - Math.cos(ang) * h, lean = u * 1.2 * k;
+      ctx.beginPath(); ctx.moveTo(bx - 2.1 * k, y); ctx.quadraticCurveTo(bx - 1.2 * k + lean * 0.5, y - h * 0.62, tx, ty); ctx.quadraticCurveTo(bx + 2.2 * k + lean * 0.4, y - h * 0.5, bx + 2.1 * k, y); ctx.closePath();
+      ctx.fillStyle = pass ? '#8fdc6a' : '#3f9a4a'; ctx.fill(); ctx.lineJoin = 'round'; ctx.lineWidth = 1.1; ctx.strokeStyle = OUTG; ctx.stroke();
+    }
+  }
+  // soft background pine: layered tiers, thinner and fainter outline so it stays behind the action
+  function pine(x, y, s, far) {
+    const ol = far ? 'rgba(31,42,74,0.45)' : 'rgba(31,42,74,0.7)', lw = far ? 1.6 : 2.2;
+    shadow(x, y + 2 * s, 16 * s, 4.5 * s, 0.2);
+    ctx.fillStyle = C.bark[1]; rr(x - 3 * s, y - 10 * s, 6 * s, 12 * s, 2); ctx.fill(); stroke(lw, ol);
+    for (let i = 0; i < 3; i++) {
+      const w = (31 - i * 8) * s, by = y - (6 + i * 15) * s, h = 22 * s;
+      const g = ctx.createLinearGradient(x - w / 2, 0, x + w / 2, 0);
+      g.addColorStop(0, far ? '#7fc4a0' : C.pine[0]); g.addColorStop(0.55, far ? '#5aa585' : C.pine[1]); g.addColorStop(1, far ? '#3e8068' : C.pine[2]);
+      ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(x - w / 2, by); ctx.quadraticCurveTo(x, by + 4 * s, x + w / 2, by); ctx.lineTo(x, by - h); ctx.closePath(); ctx.fill(); stroke(lw, ol);
+    }
+  }
+  function cloud(x, y, s) {
+    ctx.fillStyle = 'rgba(255,255,255,0.8)';
+    for (const [dx, dy, r] of [[-18, 4, 12], [0, -3, 16], [20, 3, 13], [4, 8, 14]]) { ctx.beginPath(); ctx.arc(x + dx * s, y + dy * s, r * s, 0, 7); ctx.fill(); }
+  }
+
+  // ---------- static scene (drawn once per resize, then copied every frame) ----------
+  // Raised ground is physical: the cage mound is the hit target, so it draws exactly where the collision is.
+  const EARTH = ['#c9945c', '#a8743f', '#7a5230'];
+  function drawMound() { // pass 9: no dome and no bubble outline. The lion's pen is the fence and the lion; under it only a soft flat patch of trodden earth (inside the collision circle, so a ball never rolls over it). Collision circle: cage.x, cage.y, cage.r
+    const x = cage.x, y = cage.y + CAGE_OY;
+    shadow(x + 2, y + CAGE_RY + 12, CAGE_RX + 14, 10, 0.26);
+    const g = ctx.createRadialGradient(x, y, 8, x, y, CAGE_RX + 12); g.addColorStop(0, '#e8cf99'); g.addColorStop(0.8, '#dcbb80'); g.addColorStop(1, 'rgba(214,176,112,0.0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x, y + 4, CAGE_RX + 12, CAGE_RY + 13, 0, 0, 7); ctx.fill();
+    let seed = 3; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    ctx.fillStyle = 'rgba(176,122,64,0.35)'; for (let i = 0; i < 40; i++) { const a = rnd() * 6.283, d = Math.sqrt(rnd()); ctx.beginPath(); ctx.arc(x + Math.cos(a) * d * (CAGE_RX + 6), y + 4 + Math.sin(a) * d * (CAGE_RY + 8), 0.7 + rnd() * 0.8, 0, 7); ctx.fill(); }
+    for (const [dx, dy, r] of [[-58, 10, 3.6], [-52, 26, 2.8], [50, 28, 3.2], [58, 12, 3.8], [-18, 40, 2.6]]) { const sx = x + dx, sy = y + dy; ctx.fillStyle = vgrad(sy - r, sy + r, ['#f3ede0', '#d6cbb6', '#a89c86']); ctx.beginPath(); ctx.ellipse(sx, sy, r, r * 0.7, 0, 0, 7); ctx.fill(); stroke(1.2, 'rgba(31,42,74,0.5)'); }
+    tuft(x - 62, y + 24, 0.7); tuft(x + 64, y + 22, 0.7);
+  }
+
+  // is there room for a decoration of radius r at (x, y)? Keeps trees, bushes and flowers off everything that stands on the table.
+  function isFree(x, y, r) {
+    const circles = [[cage.x, cage.y, cage.r + 18]];
+    bumpers.forEach(o => circles.push([o.x, o.y + 4, o.r + 14]));
+    obstacles.forEach(o => circles.push([o.x, o.y, o.r + 18]));
+    portals.forEach(o => circles.push([o.x, o.y, o.r + 24]));
+    flowers.forEach(f => { circles.push([f.x, f.y, 26]); });
+    ARROWS.forEach(c => circles.push([c.x, c.y, 26]));
+    for (const pts of [riverIn, riverOut]) for (let i = 0; i < pts.length; i += 2) circles.push([pts[i].x, pts[i].y, RIVER.hw + 12]);
+    for (let i = 0; i < pathPts.length; i += 3) circles.push([pathPts[i].x, pathPts[i].y, PATH.w / 2 + 10]);
+    circles.push([POOL.x, POOL.y, POOL.rx + 22]);
+    flippers.forEach(f => { const [tx, ty] = tipOf(f, f.rest); for (let t = 0; t <= 1; t += 0.25) circles.push([f.px + (tx - f.px) * t, f.py + (ty - f.py) * t, 15]); });
+    posts.forEach(o => { const xs = o.pts.map(p => p[0]), ys = o.pts.map(p => p[1]); for (let px = Math.min(...xs); px <= Math.max(...xs); px += 14) for (let py = Math.min(...ys); py <= Math.max(...ys); py += 14) circles.push([px, py, 18]); });
+    for (const [cx, cy, cr] of circles) if (Math.hypot(x - cx, y - cy) < r + cr) return false;
+    if (Math.abs(x - PANEL.x) < PANEL.w / 2 + r + 10 && Math.abs(y - PANEL.y) < PANEL.h / 2 + r + 10) return false;
+    if (x < wallL + r + 4 || x > wallR - r - 4) return false;
+    if (y < archC.y && Math.abs((x - archC.x) / (archRX - r - 6)) ** ARCH_N + Math.abs((y - archC.y) / (archRY - r - 6)) ** ARCH_N > 1) return false;
+    if (y > 540) return false;
+    return true;
+  }
+  // Decoration on the table is flat on the ground: low bushes and grass tufts only, never anything tall that looks hittable.
+  // (Tall trees come back later on the outer ledges.) Nothing here has a collision, and everything keeps off the pieces that do.
+  function placeDecor() { // pass 8: no bushes at all; a few small flat grass tufts, only where the ground looks empty
+    let seed = 5; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const tufts = [], taken = [];
+    const fits = (x, y, r) => isFree(x, y, r) && taken.every(p => Math.hypot(x - p[0], y - p[1]) > (r + p[2]) * 0.95);
+    const TZ = [[40, 130, 80, 180], [330, 300, 380, 360], [250, 290, 330, 350], [250, 450, 310, 520], [40, 400, 90, 470]];
+    for (const z of TZ) for (let i = 0; i < 200; i++) { const x = z[0] + rnd() * (z[2] - z[0]), y = z[1] + rnd() * (z[3] - z[1]); if (fits(x, y, 14)) { taken.push([x, y, 14]); tufts.push([x, y, 0.7 + rnd() * 0.25]); break; } }
+    return { tufts };
+  }
+  // the dark wooden ground under the guide rails and the flippers; only the centre gap is left open
+  const tipX = flippers[0].px + FL.len * Math.cos(FL.rest), tipY = flippers[0].py + FL.len * Math.sin(FL.rest);
+  const GAP_X = 26; // half width of the opening at the very bottom
+  function drawApron() {
+    for (const left of [true, false]) {
+      const m = left ? 1 : -1, X = x => (left ? x : W - x);
+      ctx.beginPath(); railL.forEach((p, i) => (i ? ctx.lineTo(X(p[0]), p[1]) : ctx.moveTo(X(p[0]), p[1])));
+      ctx.lineTo(X(tipX), tipY - FL.r1 - 1); ctx.lineTo(X(tipX + 6), tipY + 3); ctx.lineTo(W / 2 - m * GAP_X, H); ctx.lineTo(left ? wallL : wallR, H); ctx.closePath();
+      ctx.fillStyle = vgrad(RAIL_Y, H, ['#b07a45', '#7d5230', '#4d3019']); ctx.fill(); stroke(3);
+    }
+    // the drain: a dark slot in the floor under the gap
+    const dg = ctx.createLinearGradient(0, tipY, 0, H); dg.addColorStop(0, 'rgba(20,16,30,0.15)'); dg.addColorStop(0.4, 'rgba(20,16,30,0.85)'); dg.addColorStop(1, '#14101e');
+    ctx.fillStyle = dg; ctx.fillRect(W / 2 - GAP_X, tipY - 6, GAP_X * 2, H - tipY + 6);
+  }
+  function paw(x, y, s, fill, outline) { // a paw print: one big pad and four toes
+    const pad = [[0, 4, 7.2, 6], [-8.8, -4.2, 3.2, 3.9], [-3.2, -9.4, 3.4, 4.2], [3.2, -9.4, 3.4, 4.2], [8.8, -4.2, 3.2, 3.9]];
+    ctx.fillStyle = fill;
+    for (const [dx, dy, rx, ry] of pad) { ctx.beginPath(); ctx.ellipse(x + dx * s, y + dy * s, rx * s, ry * s, dx * 0.03, 0, 7); ctx.fill(); if (outline) stroke(1.4 * s, outline); }
+  }
+  // ---------- the river and the pool: drawing ----------
+  function flowPath(pts, off = 0, from = 0, to = pts.length) { // a river's centre line (or a line shifted sideways by off) as a path
+    const p = new Path2D(); for (let i = from; i < to; i++) { const q = pts[i], x = q.x - q.fy * off, y = q.y + q.fx * off; if (i > from) p.lineTo(x, y); else p.moveTo(x, y); } return p;
+  }
+  function riverStroke(pts, hw, outline, bank) { // earth bank, thin dark outline, water, a paler middle
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; const path = flowPath(pts);
+    if (bank) { ctx.strokeStyle = '#cfa56e'; ctx.lineWidth = 2 * hw + 13; ctx.stroke(path); }
+    if (outline) { ctx.strokeStyle = C.line; ctx.lineWidth = 2 * hw + 4.5; ctx.stroke(path); }
+    ctx.strokeStyle = '#7fdcea'; ctx.lineWidth = 2 * hw; ctx.stroke(path);
+    ctx.strokeStyle = 'rgba(208,249,253,0.5)'; ctx.lineWidth = hw * 0.85; ctx.stroke(path);
+  }
+  const stoneFlat = (x, y, r) => { // a flat rim stone: low and pale, so it never looks like an obstacle
+    ctx.fillStyle = 'rgba(31,42,74,0.16)'; ctx.beginPath(); ctx.ellipse(x + 1.2, y + 1.8, r * 1.1, r * 0.68, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = vgrad(y - r, y + r, ['#dfe4ea', '#b8c0cb', '#8e98a6']); ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.68, 0, 0, 7); ctx.fill(); stroke(1.4, 'rgba(31,42,74,0.6)');
+    shine(x - r * 0.3, y - r * 0.2, r * 0.4, r * 0.15, -0.3, 0.5);
+  };
+  // rim stones round the pool (angle, size); none where the river comes and goes
+  const POOL_STONES = [[-1.35, 6.5], [-0.9, 7.5], [-0.4, 6], [0.1, 7], [0.55, 8], [1.0, 6.5], [1.45, 7.5], [1.95, 6], [2.4, 7], [-2.0, 6.5]];
+  const poolRock = a => [POOL.x + Math.cos(a) * (POOL.rx + 8), POOL.y + Math.sin(a) * (POOL.ry + 7)];
+  function drawRiverStatic() { // earth banks and water; the pool; flat stones. (the wall rim is painted over afterwards by drawRiverMouths)
+    riverStroke(riverIn, RIVER.hw, true, true); riverStroke(riverOut, RIVER.hw, true, true);
+    const el = e => { ctx.beginPath(); ctx.ellipse(POOL.x, POOL.y, POOL.rx + e, POOL.ry + e, 0, 0, 7); ctx.fill(); };
+    ctx.fillStyle = '#cfa56e'; el(8); ctx.fillStyle = C.line; el(2.8); ctx.fillStyle = '#74d6e6'; el(0);
+    const g = ctx.createRadialGradient(POOL.x + 8, POOL.y - 8, 4, POOL.x, POOL.y, POOL.rx); g.addColorStop(0, 'rgba(208,249,253,0.6)'); g.addColorStop(1, 'rgba(208,249,253,0)'); ctx.fillStyle = g; el(0);
+    // the river opens into the pool: its water is painted over the pool's outline, so there is no line across the mouth
+    ctx.lineCap = 'round'; for (const [pts, a, b] of [[riverIn, riverIn.length - 3, riverIn.length], [riverOut, 0, 3]]) { ctx.strokeStyle = '#7fdcea'; ctx.lineWidth = 2 * RIVER.hw - 1; ctx.stroke(flowPath(pts, 0, a, b)); ctx.strokeStyle = 'rgba(208,249,253,0.5)'; ctx.lineWidth = RIVER.hw * 0.85; ctx.stroke(flowPath(pts, 0, a, b)); }
+    ctx.strokeStyle = 'rgba(230,252,255,0.5)'; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.setLineDash([12, 30]);
+    ctx.beginPath(); ctx.ellipse(POOL.x, POOL.y, POOL.rx * 0.66, POOL.ry * 0.62, 0.2, 0.3, 3.3); ctx.stroke(); ctx.beginPath(); ctx.ellipse(POOL.x, POOL.y, POOL.rx * 0.4, POOL.ry * 0.36, 0, 3.6, 6.1); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeStyle = 'rgba(230,252,255,0.55)'; ctx.lineWidth = 2.4; ctx.setLineDash([14, 40]); for (const pts of [riverIn, riverOut]) { ctx.stroke(flowPath(pts, -9)); ctx.lineDashOffset = -20; ctx.stroke(flowPath(pts, 8)); ctx.lineDashOffset = 0; } ctx.setLineDash([]);
+    for (const [a, r] of POOL_STONES) { const [x, y] = poolRock(a); if (x > 26) stoneFlat(x, y, r); }
+    for (const [x, y, r] of RIVER_ROCKS) stoneFlat(x, y, r);
+    cattail(22, POOL.y - 26, 0.7, 0); cattail(23, POOL.y + 33, 0.65, 0);   // reeds at the pool's edge, painted flat into the ground right at the wall (the rim covers half of each), so nothing tall stands where a ball can roll
+  }
+  function drawRiverMouths() { // painted over the wooden rim: the water comes in and goes out through gaps in the left wall (no outline across the water)
+    for (const pts of [riverIn, riverOut]) {
+      let sub;
+      if (pts === riverIn) { let n = 0; while (n < pts.length - 1 && pts[n].x < 34) n++; sub = [0, n + 1]; }
+      else { let n = 0; while (n < pts.length - 1 && pts[n].x >= 34) n++; sub = [Math.max(0, n - 1), pts.length]; }
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round'; const path = flowPath(pts, 0, sub[0], sub[1]);
+      ctx.strokeStyle = C.line; ctx.lineWidth = 2 * RIVER.hw + 4.5; ctx.stroke(path); ctx.strokeStyle = '#7fdcea'; ctx.lineWidth = 2 * RIVER.hw; ctx.stroke(path); ctx.strokeStyle = 'rgba(208,249,253,0.5)'; ctx.lineWidth = RIVER.hw * 0.85; ctx.stroke(path);
+    }
+  }
+  function cattail(x, y, s, sway) { // a clump of reeds with brown heads
+    ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+    for (const [dx, h, lean] of [[-5, 30, -0.12], [0, 36, 0.04], [5, 27, 0.14]]) { // leaf blades behind
+      ctx.fillStyle = C.leaf[2]; ctx.beginPath(); ctx.moveTo(dx - 2, 0); ctx.quadraticCurveTo(dx + lean * 20 + sway * 2, -h * 0.55, dx + lean * 34 + sway * 4, -h * 0.9); ctx.quadraticCurveTo(dx + 4 + lean * 10, -h * 0.4, dx + 2, 0); ctx.closePath(); ctx.fill(); stroke(1.1, OUTG);
+    }
+    for (const [dx, h, lean] of [[-3, 34, -0.08], [3, 40, 0.06]]) {
+      const tx = dx + lean * h + sway * 3, ty = -h;
+      ctx.strokeStyle = C.line; ctx.lineWidth = 3.4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(dx, 0); ctx.lineTo(tx, ty + 8); ctx.stroke(); ctx.strokeStyle = '#6fb04e'; ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.fillStyle = vgrad(ty - 4, ty + 10, ['#a8754a', '#7a4a28', '#4c2d18']); ctx.beginPath(); ctx.ellipse(tx, ty + 3, 3.2, 8, lean * 0.6, 0, 7); ctx.fill(); stroke(1.5);
+    }
+    ctx.restore();
+  }
+  function lilyPad(x, y, r, rot, flower, bob) {
+    ctx.save(); ctx.translate(x, y + bob); ctx.rotate(rot);
+    ctx.fillStyle = 'rgba(31,42,74,0.14)'; ctx.beginPath(); ctx.ellipse(1.5, 2.5, r, r * 0.9, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, r, 0.35, Math.PI * 2 - 0.35); ctx.closePath();   // a round pad with a notch cut in
+    ctx.fillStyle = vgrad(-r, r, ['#b4ec7a', '#79cc5c', '#4aa347']); ctx.fill(); stroke(1.7, OUTG);
+    ctx.strokeStyle = 'rgba(40,110,60,0.45)'; ctx.lineWidth = 0.9; for (const a of [0.9, 1.9, 3, 4.2, 5.2]) { ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * r * 0.8, Math.sin(a) * r * 0.8); ctx.stroke(); }
+    shine(-r * 0.3, -r * 0.35, r * 0.3, r * 0.14, -0.5, 0.5);
+    ctx.restore();
+    if (flower) { for (let p = 0; p < 6; p++) { const a = p * 1.0472 + rot; blob(x + Math.cos(a) * 3.4, y + bob - 2 + Math.sin(a) * 3, 2.7, 2.7, ['#fff0f6', '#ffc1d6', '#ef8fb4'], 1, false); } blob(x, y + bob - 2, 2, 2, C.gold, 0.9); }
+  }
+  function drawFrog(x, y, env, blinkT, lx, ly) { // a round green frog, about 26 wide, sitting on a flat stone: big shiny eyes, blush cheeks, a smile. env 0 = sitting, 1 = up and headbutting (lx, ly: which way he leans)
+    const lift = 9 * Math.sin(Math.min(1, env) * Math.PI / 2), sq = 1 - 0.1 * env;
+    ctx.save();
+    ctx.fillStyle = 'rgba(31,42,74,0.18)'; ctx.beginPath(); ctx.ellipse(x + 2, y + 12, 17, 6, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = vgrad(y + 3, y + 14, ['#dfe4ea', '#b8c0cb', '#8e98a6']); ctx.beginPath(); ctx.ellipse(x, y + 9, 17, 7.5, 0, 0, 7); ctx.fill(); stroke(1.8, 'rgba(31,42,74,0.7)');   // the flat stone he sits on
+    ctx.translate(x + lx * env * 5, y - lift + ly * env * 3); ctx.scale(sq, 1 + 0.12 * env);
+    for (const sx of [-1, 1]) { blob(sx * 10.5, 5, 5.2, 4.2, ['#b4ec7a', '#79cc5c', '#4aa347'], 1.8); blob(sx * 7.5, 8.6, 4, 2.4, ['#c9f58f', '#8ed65f', '#4fae47'], 1.5); }   // legs and feet
+    blob(0, 1.2, 11, 8.4, ['#c9f58f', '#8ed65f', '#4fae47'], 2);                                          // body
+    ctx.fillStyle = '#fff3c6'; ctx.beginPath(); ctx.ellipse(0, 4.2, 5.6, 4.6, 0, 0, 7); ctx.fill();        // cream belly
+    blob(0, -5.6, 12.4, 8.6, ['#d6f89a', '#94de62', '#52b04a'], 2.2, true);                              // the wide head
+    const open = blinkT > 0.12 || env > 0.2;
+    for (const sx of [-1, 1]) {
+      blob(sx * 7.6, -12.2, 5.6, 5.4, ['#d6f89a', '#94de62', '#52b04a'], 2);                              // eye bumps
+      if (open) { ctx.fillStyle = C.line; ctx.beginPath(); ctx.arc(sx * 7.6, -12, 3.7, 0, 7); ctx.fill(); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(sx * 7.6 - 1.2, -13.4, 1.4, 0, 7); ctx.fill(); ctx.beginPath(); ctx.arc(sx * 7.6 + 1.3, -10.6, 0.8, 0, 7); ctx.fill(); }
+      else { ctx.strokeStyle = C.line; ctx.lineWidth = 1.8; ctx.lineCap = 'round'; ctx.beginPath(); ctx.arc(sx * 7.6, -12, 3.4, 0.2, 2.9); ctx.stroke(); }
+      blush(sx * 8.8, -3.6, 2.9, 1.9, 0.6);
+    }
+    smile(0, -4.4, 3.4);
+    ctx.restore();
+  }
+  function drawRiverAnim() { // dashes slide down the river, ripples spread in the pool, pads bob, the reeds sway, the frog sits, blinks and headbutts
+    const t = clock;
+    ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (const [k, pts] of [[0, riverIn], [1, riverOut]]) {
+      ctx.setLineDash([0.1, 14]); ctx.lineDashOffset = -t * 16 - k * 5; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2.9; ctx.stroke(flowPath(pts, -11));
+      ctx.setLineDash([0.1, 19]); ctx.lineDashOffset = -t * 12 - 6; ctx.lineWidth = 2.3; ctx.stroke(flowPath(pts, 11));
+      ctx.setLineDash([9, 36]); ctx.lineDashOffset = -t * 24; ctx.strokeStyle = 'rgba(30,118,150,0.85)'; ctx.lineWidth = 2.2; ctx.stroke(flowPath(pts, 2));
+    }
+    ctx.setLineDash([]); ctx.lineDashOffset = 0;
+    const ring = (x, y, k, rx, ry) => { ctx.strokeStyle = 'rgba(255,255,255,' + 0.7 * (1 - k) + ')'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.ellipse(x, y, rx * (0.6 + k), ry * (0.6 + k), 0, 0, 7); ctx.stroke(); };
+    RIVER_ROCKS.forEach(([x, y, r], i) => { for (const o of [0, 0.5]) ring(x, y + 1, (t * 0.45 + i * 0.3 + o) % 1, r + 5, r * 0.8 + 3); });
+    for (const o of [0, 0.5, 0.25, 0.75]) ring(POOL.x - 6 + Math.sin(o * 9) * 14, POOL.y + Math.cos(o * 7) * 10, (t * 0.3 + o) % 1, 8, 4);
+    for (let i = 0; i < 3; i++) { // floating leaves
+      const tt = (((t * 0.03 + i * 0.34) % 1) + 1) % 1, p = riverIn[Math.floor(tt * (riverIn.length - 1))], sw = Math.sin(t * 1.2 + i * 2.1) * 6;
+      ctx.save(); ctx.translate(p.x - p.fy * sw, p.y + p.fx * sw); ctx.rotate(Math.atan2(p.fy, p.fx) + Math.sin(t * 2 + i) * 0.3);
+      ctx.fillStyle = i === 1 ? C.leaf[0] : C.leaf[1]; ctx.beginPath(); ctx.ellipse(0, 0, 5.4, 2.7, 0, 0, 7); ctx.fill(); stroke(1.1, 'rgba(31,42,74,0.6)'); ctx.restore();
+    }
+    ctx.restore();
+    PADS.forEach(([x, y, r, rot, fl], i) => lilyPad(x, y, r, rot, fl, Math.sin(t * 1.3 + i * 2) * 0.8));
+    const env = FROG.act < 0 ? 0 : FROG.act < FROG.hit ? FROG.act / FROG.hit : Math.max(0, 1 - (FROG.act - FROG.hit) / (FROG.dur - FROG.hit));
+    drawFrog(FROG.x, FROG.y, env, ((t * 0.33) % 1) * 3 > 2.85 ? 0 : 1, FROG.lx, FROG.ly);
+  }
+
+  // ---------- the path and the animals: drawing ----------
+  function pathPoly(extra, ph) { // the path's outline with a slightly uneven edge (a smooth wobble in the width), as one closed shape
+    const A = [], B = [];
+    pathPts.forEach((p, i) => {
+      const nx = -p.ty, ny = p.tx, h = PATH.w / 2 + extra;
+      const wa = h + 2.3 * Math.sin(i * 0.31 + ph) + 1.3 * Math.sin(i * 0.83 + ph * 2.1), wb = h + 2.3 * Math.sin(i * 0.27 + ph + 2) + 1.3 * Math.sin(i * 0.77 + ph * 1.3);
+      A.push([p.x + nx * wa, p.y + ny * wa]); B.push([p.x - nx * wb, p.y - ny * wb]);
+    });
+    const path = new Path2D(); A.forEach((q, i) => (i ? path.lineTo(q[0], q[1]) : path.moveTo(q[0], q[1]))); for (let i = B.length - 1; i >= 0; i--) path.lineTo(B[i][0], B[i][1]); path.closePath(); return path;
+  }
+  function drawPath() { // warm sand, a darker uneven edge, a soft shadow where grass meets sand, a few pebbles and little footprints; flat, the ball rolls over it
+    ctx.save(); ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.fillStyle = 'rgba(38,98,48,0.16)'; ctx.fill(pathPoly(8.5, 0.4)); ctx.fillStyle = 'rgba(38,98,48,0.2)'; ctx.fill(pathPoly(5, 0.4));                       // the soft shadow on the grass
+    const edge = pathPoly(1.4, 1); ctx.fillStyle = '#d9ab6d'; ctx.fill(edge); ctx.strokeStyle = 'rgba(122,78,40,0.6)'; ctx.lineWidth = 1.8; ctx.stroke(edge);       // darker sand edge with a thin outline
+    ctx.fillStyle = '#f4d9a2'; ctx.fill(pathPoly(-2.2, 2.3));
+    const mid = new Path2D(); pathPts.forEach((p, i) => (i ? mid.lineTo(p.x, p.y) : mid.moveTo(p.x, p.y)));
+    ctx.strokeStyle = 'rgba(255,243,208,0.55)'; ctx.lineWidth = 11; ctx.stroke(mid);                                                                                     // a paler middle, worn smooth
+    let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    ctx.fillStyle = 'rgba(176,122,64,0.38)'; for (let i = 0; i < 60; i++) { const q = pathAt(rnd() * PATH_LEN), o = (rnd() - 0.5) * 26; ctx.beginPath(); ctx.arc(q.x - q.ty * o, q.y + q.tx * o, 0.7 + rnd() * 0.7, 0, 7); ctx.fill(); }   // sand speckles
+    for (let s = 14, k = 0; s < PATH_LEN - 10; s += 21 + rnd() * 6, k++) {  // small footprints: a pair of hoof marks, now and then a tiny paw
+      const q = pathAt(s), o = (k % 2 ? 1 : -1) * (3.5 + rnd() * 3), px = q.x - q.ty * o, py = q.y + q.tx * o, ang = Math.atan2(q.ty, q.tx);
+      ctx.fillStyle = 'rgba(168,114,58,0.5)';
+      if (k % 4 === 3) { ctx.save(); ctx.translate(px, py); ctx.rotate(ang + Math.PI / 2); ctx.globalAlpha = 0.55; paw(0, 0, 0.5, 'rgba(160,106,52,1)'); ctx.restore(); }
+      else for (const sg of [-1, 1]) { ctx.save(); ctx.translate(px - q.ty * sg * 1.9, py + q.tx * sg * 1.9); ctx.rotate(ang); ctx.beginPath(); ctx.ellipse(0, 0, 2.5, 1.5, 0, 0, 7); ctx.fill(); ctx.restore(); }
+    }
+    for (let i = 0; i < 15; i++) { // pebbles
+      const q = pathAt(10 + rnd() * (PATH_LEN - 20)), o = (rnd() > 0.5 ? 1 : -1) * (5.5 + rnd() * 6), x = q.x - q.ty * o, y = q.y + q.tx * o, r = 1.8 + rnd() * 1.8;
+      ctx.fillStyle = 'rgba(80,55,30,0.2)'; ctx.beginPath(); ctx.ellipse(x + 0.8, y + 1.3, r * 1.1, r * 0.7, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = vgrad(y - r, y + r, ['#f3ede0', '#d6cbb6', '#a89c86']); ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.7, 0, 0, 7); ctx.fill(); stroke(1.2, 'rgba(31,42,74,0.5)');
+      shine(x - r * 0.3, y - r * 0.25, r * 0.4, r * 0.15, -0.3, 0.55);
+    }
+    ctx.restore();
+  }
+  // the rim of the table, in one place: the arch and walls (and the guide rails when rails is true). Also repainted over the animals at the two path ends, so they walk out from UNDER the rim.
+  const RIM = [[16, '#1f2a4a'], [11, '#8a5a35'], [5, '#d3a469']];
+  function strokeRim(rails) {
+    for (const [lw, col] of RIM) {
+      ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      ctx.beginPath(); ctx.moveTo(wallL, H); ctx.lineTo(wallL, archC.y); for (const p of archPts) ctx.lineTo(p[0], p[1]); ctx.lineTo(wallR, H); ctx.stroke();
+      if (rails) for (const rail of [railL, railR]) { ctx.beginPath(); rail.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.stroke(); }
+    }
+  }
+  function rimPatch(x, y, hw, hh) { ctx.save(); ctx.beginPath(); ctx.rect(x - hw, y - hh, 2 * hw, 2 * hh); ctx.clip(); strokeRim(false); drawEntranceTrees(); ctx.restore(); }
+  // The two ends of the trail are entrances to the forest: each disappears under the rim in a gap between two simple trees (placeholders; the real forest-entrance art comes later).
+  const TREE = { off: 36, out: 9 };   // how far each tree stands from the trail's middle, and how far out along it
+  function drawTree(x, y) { // a round glossy canopy on a short trunk, a flat shadow under it
+    shadow(x + 2, y + 13, 15, 5, 0.28);
+    ctx.fillStyle = vgrad(y + 4, y + 16, C.bark); rr(x - 3.2, y + 4, 6.4, 11, 2); ctx.fill(); stroke(2);
+    blob(x, y - 3, 16, 15, ['#8fe08a', '#3f9a5b', '#25694a'], 2.6, true); blob(x + 8, y + 1, 8.5, 7.5, ['#7fd37e', '#3a9457', '#25694a'], 2); blob(x - 8, y + 2, 8, 7, ['#7fd37e', '#3a9457', '#25694a'], 2);
+  }
+  function wallTangent(x, y) { // the direction the rim runs in at a point
+    if (y >= archC.y) return [0, 1];
+    let bi = 0, bd = 1e9; archPts.forEach((p, i) => { const d = Math.hypot(p[0] - x, p[1] - y); if (d < bd) { bd = d; bi = i; } });
+    const a = archPts[Math.max(0, bi - 1)], b = archPts[Math.min(archPts.length - 1, bi + 1)], dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1; return [dx / l, dy / l];
+  }
+  function drawEntranceTrees() { // one tree each side of the gap, along the rim, far enough apart for the trail (which may cross the rim at a slant) to pass between them
+    pathEnds.forEach(e => { const tg = wallTangent(e.x, e.y), sinT = Math.sqrt(Math.max(0.25, 1 - (tg[0] * e.tx + tg[1] * e.ty) ** 2)), off = PATH.w / 2 / sinT + 15 + 5; for (const sg of [-1, 1]) drawTree(e.x + tg[0] * sg * off, e.y + tg[1] * sg * off); });
+  }
+
+
+  const SHEEP_FACE = ['#7d7790', '#48435a', '#2a2736'], DEER_FUR = ['#ffd08f', '#f59c47', '#cf6a22'], BUN_FUR = ['#ffe9c4', '#f6c183', '#d9954e'];
+  function eyeDark(x, y, rx, ry) { // the big glossy eye of the lion and the frog: dark, with two highlights
+    ctx.fillStyle = C.line; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x - rx * 0.36, y - ry * 0.42, rx * 0.46, 0, 7); ctx.fill(); ctx.beginPath(); ctx.arc(x + rx * 0.4, y + ry * 0.4, rx * 0.22, 0, 7); ctx.fill();
+  }
+  function blush(x, y, rx, ry, a) { ctx.fillStyle = 'rgba(255,120,150,' + a + ')'; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 7); ctx.fill(); }
+  function smile(x, y, w) { ctx.strokeStyle = C.line; ctx.lineWidth = 1.5; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x - w, y); ctx.quadraticCurveTo(x - w / 2, y + w * 0.9, x, y + 0.2); ctx.quadraticCurveTo(x + w / 2, y + w * 0.9, x + w, y); ctx.stroke(); }
+  function drawSheep(f, ph) { // round cream fleece, dark face, floppy ears
+    const sw = Math.sin(ph) * 1.6;
+    shadow(0, 14, 20, 5.2, 0.26);
+    for (const [lx, sg] of [[-9, 1], [-3.5, -1], [6.5, 1], [12.5, -1]]) { const x = lx * f, lift = sg * sw > 0.4 ? -1.4 : 0; ctx.fillStyle = vgrad(6, 14, ['#6b657c', '#3d394d', '#252230']); rr(x - 2.6, 6 + lift, 5.2, 8, 2.2); ctx.fill(); stroke(1.9); }
+    blob(-15.5 * f, -5, 4.6, 4.6, C.cream, 1.9);                                                    // tail puff
+    for (let i = 0; i < 10; i++) { const a = i * 0.6283 + 0.3; blob(Math.cos(a) * 11.5, -2.5 + Math.sin(a) * 8, 6.4, 6.1, C.cream, 1.9); }   // the fleece: a scalloped ring of puffs
+    blob(0, -2.5, 13, 9.6, C.cream, 0);
+    shine(-5, -9, 6, 2.4, -0.3, 0.75);
+    ctx.strokeStyle = 'rgba(214,170,104,0.55)'; ctx.lineWidth = 1.2; ctx.lineCap = 'round'; for (const [x, y] of [[-6, -1], [3, 1], [-1, -6]]) { ctx.beginPath(); ctx.arc(x, y, 3, 3.6, 5.6); ctx.stroke(); }
+    const hx = 12 * f, hy = 2;
+    for (const sx of [-1, 1]) { ctx.save(); ctx.translate(hx + sx * 8.2, hy - 1); ctx.rotate(sx * 0.7 + Math.sin(ph * 0.5) * 0.05); blob(0, 2.2, 5.4, 2.8, SHEEP_FACE, 1.9); ctx.restore(); }   // floppy ears
+    blob(hx, hy, 8.2, 7.8, SHEEP_FACE, 2.2);
+    blob(hx, hy - 6.4, 6.6, 3.8, C.cream, 1.8);                                                      // a fleece fringe on the forehead
+    shine(hx - 3.2, hy - 2.2, 2.6, 1.2, -0.5, 0.45);
+    for (const sx of [-1, 1]) { const ex = hx + sx * 3.2, ey = hy + 0.2; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex, ey, 3, 0, 7); ctx.fill(); stroke(1.1, 'rgba(31,42,74,0.7)'); ctx.fillStyle = C.line; ctx.beginPath(); ctx.arc(ex + sx * 0.2, ey + 0.4, 1.7, 0, 7); ctx.fill(); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex - 0.5, ey - 0.6, 0.8, 0, 7); ctx.fill(); }
+    blush(hx - 5.6, hy + 4.4, 2.2, 1.5, 0.55); blush(hx + 5.6, hy + 4.4, 2.2, 1.5, 0.55);
+    ctx.fillStyle = '#9a92ab'; ctx.beginPath(); ctx.ellipse(hx, hy + 4.4, 2.2, 1.4, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 1.2; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(hx - 2.4, hy + 6.4); ctx.quadraticCurveTo(hx, hy + 8, hx + 2.4, hy + 6.4); ctx.stroke();
+  }
+  function drawDeer(f, ph) { // orange with cream spots, small antlers, big pink-inner ears
+    const sw = Math.sin(ph) * 1.5;
+    shadow(0, 13, 19, 5, 0.26);
+    for (const [lx, sg] of [[-10, 1], [-5, -1], [6, 1], [11.5, -1]]) { const x = lx * f, lift = sg * sw > 0.4 ? -1.4 : 0; ctx.fillStyle = vgrad(4, 11, DEER_FUR); rr(x - 2.3, 3.5 + lift, 4.6, 8, 2); ctx.fill(); stroke(1.9); ctx.fillStyle = '#5a3722'; rr(x - 2.6, 10.2 + lift, 5.2, 3.4, 1.5); ctx.fill(); stroke(1.6); }
+    blob(-14.5 * f, -7, 3.6, 4.6, ['#ffffff', '#fff3dc', '#f0d7a6'], 1.9);                       // little white tail
+    blob(0, -1, 15.5, 9.6, DEER_FUR, 2.2, true);
+    ctx.save(); ctx.beginPath(); ctx.ellipse(0, -1, 14.4, 8.6, 0, 0, 7); ctx.clip(); ctx.fillStyle = 'rgba(255,243,214,0.95)'; ctx.beginPath(); ctx.ellipse(f * 2, 8, 12, 4.2, 0, 0, 7); ctx.fill(); ctx.restore();   // cream belly
+    for (const [x, y, rx, ry] of [[-8, -5, 2.7, 1.7], [-2, -7, 2.5, 1.6], [4.5, -5.5, 2.3, 1.5], [-4.5, -1, 2.1, 1.4], [9, -1.5, 1.9, 1.3]]) { ctx.fillStyle = '#fff3d6'; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 7); ctx.fill(); stroke(1, 'rgba(160,80,30,0.55)'); }
+    const hx = 12.5 * f, hy = -6;
+    for (const sx of [-1, 1]) { // antlers: a small forked branch each
+      const bx = hx + sx * 3.4, by = hy - 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      for (const [lw, col] of [[4.6, C.line], [2.4, '#8a5430']]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(bx, by + 1); ctx.lineTo(bx + sx * 2.4, by - 6.5); ctx.moveTo(bx + sx * 1.4, by - 3.4); ctx.lineTo(bx + sx * 5.4, by - 6); ctx.moveTo(bx + sx * 2.4, by - 6.5); ctx.lineTo(bx + sx * 1.2, by - 10); ctx.stroke(); }
+    }
+    for (const sx of [-1, 1]) { ctx.save(); ctx.translate(hx + sx * 9, hy - 2.6); ctx.rotate(sx * 0.55); blob(0, 0, 5.8, 3.6, DEER_FUR, 2); ctx.fillStyle = '#ff9fb4'; ctx.beginPath(); ctx.ellipse(0, 0.2, 3.5, 1.9, 0, 0, 7); ctx.fill(); ctx.restore(); }   // big ears with pink inners
+    blob(hx, hy, 8.4, 7.6, DEER_FUR, 2.2, true);
+    ctx.fillStyle = '#fff3d6'; ctx.beginPath(); ctx.ellipse(hx, hy + 3.4, 5.4, 3.6, 0, 0, 7); ctx.fill();                                    // cream muzzle
+    ctx.fillStyle = '#d4607a'; ctx.beginPath(); ctx.ellipse(hx, hy + 1.8, 2, 1.4, 0, 0, 7); ctx.fill(); stroke(1.1);
+    for (const sx of [-1, 1]) eyeDark(hx + sx * 3.7, hy - 1.4, 2.5, 3.1);
+    blush(hx - 6.2, hy + 2.8, 2, 1.4, 0.6); blush(hx + 6.2, hy + 2.8, 2, 1.4, 0.6);
+    smile(hx, hy + 4.6, 2.2);
+  }
+  function drawBunny(f, ph, hy0) { // round body, long ears, fluffy tail; it hops (hy0 = height of the hop)
+    const air = Math.min(1, hy0 / 3);
+    shadow(0, 11.5, 12 - hy0 * 0.35, 3.8 - hy0 * 0.1, 0.26 - hy0 * 0.012);
+    ctx.save(); ctx.translate(0, -hy0);
+    blob(-10.5 * f, 1.5, 4.6, 4.6, ['#ffffff', '#fff3dc', '#f0d7a6'], 1.9);                       // fluffy tail
+    blob(-5.5 * f, 9.2 + air * 1.2, 4.4, 2.8, C.cream, 1.7);                                      // hind foot
+    blob(1, 1, 11, 9.4, BUN_FUR, 2.2, true);
+    ctx.save(); ctx.beginPath(); ctx.ellipse(1, 1, 10, 8.4, 0, 0, 7); ctx.clip(); ctx.fillStyle = 'rgba(255,246,226,0.95)'; ctx.beginPath(); ctx.ellipse(f * 2, 8.4, 8, 3.2, 0, 0, 7); ctx.fill(); ctx.restore();
+    blob(6.5 * f, 9, 3.6, 2.6, C.cream, 1.7);                                                      // front paw
+    const hx = 6.5 * f, hy = -5.5;
+    for (const sx of [-1, 1]) { ctx.save(); ctx.translate(hx + sx * 3.6, hy - 5.5); ctx.rotate(sx * 0.2 - f * 0.12 + Math.sin(ph) * 0.05); blob(0, -8.6, 3.5, 9.6, BUN_FUR, 2); ctx.fillStyle = '#ff9fb4'; ctx.beginPath(); ctx.ellipse(0, -8.2, 1.8, 6.6, 0, 0, 7); ctx.fill(); ctx.restore(); }   // long ears
+    blob(hx, hy, 8.4, 7.5, BUN_FUR, 2.2, true);
+    ctx.fillStyle = 'rgba(255,246,226,0.97)'; ctx.beginPath(); ctx.ellipse(hx, hy + 3.2, 5.2, 3.4, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ff8fa8'; ctx.beginPath(); ctx.ellipse(hx, hy + 1.6, 1.7, 1.2, 0, 0, 7); ctx.fill(); stroke(1);
+    ctx.fillStyle = '#fff'; for (const sx of [-1, 1]) { ctx.fillRect(hx + sx * 0.9 - 0.9, hy + 4.4, 1.8, 2.2); } ctx.strokeStyle = C.line; ctx.lineWidth = 0.9; ctx.strokeRect(hx - 1.8, hy + 4.4, 3.6, 2.2);
+    for (const sx of [-1, 1]) eyeDark(hx + sx * 3.5, hy - 1.6, 2.4, 3);
+    blush(hx - 6, hy + 2.6, 1.9, 1.3, 0.6); blush(hx + 6, hy + 2.6, 1.9, 1.3, 0.6);
+    ctx.restore();
+  }
+  function drawAnimal(an) {
+    ctx.save(); ctx.translate(an.x, an.y);
+    const pop = 1 + 0.1 * (an.bounced || 0); ctx.scale(pop, pop);
+    if (an.type === 'sheep') drawSheep(an.face, an.ph);
+    else if (an.type === 'deer') drawDeer(an.face, an.ph);
+    else drawBunny(an.face, an.ph, Math.abs(Math.sin(an.ph * 0.5)) * 7);
+    ctx.restore();
+  }
+  function drawAnimals() { // clipped to the table, then the rim repainted at the two path ends, so each animal walks out from under the wall
+    if (!animals.length) return;
+    ctx.save(); tablePath(); ctx.clip(); animals.forEach(drawAnimal); ctx.restore();
+    for (const e of pathEnds) if (animals.some(an => Math.hypot(an.x - e.x, an.y - e.y) < 80)) rimPatch(e.x, e.y, 84, 84);
+  }
+  function drawPanelBase() { // the flat paw-print decal, painted on the grass: no frame, nothing raised
+    const { x, y } = PANEL;
+    paw(x, y, 3.1, 'rgba(255,244,196,0.5)', 'rgba(52,110,48,0.38)');
+  }
+  function buildBg() {
+    tableBg = document.createElement('canvas'); tableBg.width = flat.width; tableBg.height = flat.height;
+    const real = ctx; ctx = tableBg.getContext('2d');
+    ctx.setTransform(RS, 0, 0, RS, MX * RS, OY * RS);
+
+    // the playfield
+    ctx.save(); tablePath(); ctx.clip();
+    const fg = ctx.createLinearGradient(0, -TOPADD, 0, H); fg.addColorStop(0, '#93dc72'); fg.addColorStop(1, '#5fb54e'); ctx.fillStyle = fg; ctx.fillRect(0, -TOPADD, W, H + TOPADD);
+    ctx.fillStyle = 'rgba(255,255,255,0.05)'; for (let y = -TOPADD; y < H; y += 90) ctx.fillRect(0, y, W, 45);
+    // decoration goes first (only where nothing stands), then the raised ground on top of it
+    const decor = placeDecor();
+    for (const [x, y, s] of decor.tufts) tuft(x, y, s);
+    // scattered tiny flowers, only on bare grass
+    let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let i = 0; i < 90; i++) {
+      const x = 22 + rnd() * (W - 44), y = -30 + rnd() * 580; if (!isFree(x, y, 4)) continue;
+      ctx.fillStyle = ['rgba(255,255,255,0.7)', 'rgba(255,226,120,0.75)', 'rgba(255,170,190,0.7)'][i % 3]; ctx.beginPath(); ctx.arc(x, y, 1.7, 0, 7); ctx.fill();
+    }
+    drawRiverStatic();
+    drawPath();
+    drawMound();
+    drawPanelBase();
+    paw(W / 2, FL.pivotY - 26, 1.35, 'rgba(255,214,90,0.85)', 'rgba(31,42,74,0.55)'); // paw mark on the floor above the gap
+    drawApron();
+    ctx.restore();
+
+    // wooden rim with a lighter top edge: the table edge (arch, walls, bottom lip) and the two guide rails
+    strokeRim(true);
+    drawEntranceTrees();
+    drawRiverMouths();
+    ctx = real;
+  }
+  function drawLip() { // the bottom edge of the table, painted over the ball so it drops out of sight into the gap
+    for (const [lw, col] of [[16, C.line], [11, '#8a5a35'], [5, '#d3a469']]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(wallL, H); ctx.lineTo(wallR, H); ctx.stroke(); }
+  }
+
+  // ---------- table pieces ----------
+  function drawChevrons() { // painted floor arrows: the bright pulsing ones are real (they boost the ball), the dim ones are decoration
+    ARROWS.forEach((c, ci) => {
+      const n = c.real ? 2 : 1;
+      for (let i = 0; i < n; i++) {
+        const k = (Math.sin(clock * 4 - i * 1.4 + ci * 1.1) + 1) / 2, hot = c.real ? Math.max(k, c.pulse) : 0;
+        ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.a + Math.PI / 2); ctx.translate(0, n === 2 ? i * 15 - 8 : 0); if (!c.real) ctx.scale(0.8, 0.8);
+        if (c.real) { ctx.shadowColor = 'rgba(255,220,90,' + (0.5 + 0.5 * hot) + ')'; ctx.shadowBlur = 14; }
+        ctx.fillStyle = c.real ? 'rgba(255,230,110,' + (0.62 + 0.38 * hot) + ')' : 'rgba(255,246,200,0.28)';
+        ctx.beginPath(); ctx.moveTo(-15, 12); ctx.lineTo(0, -4); ctx.lineTo(15, 12); ctx.lineTo(15, 19); ctx.lineTo(0, 3); ctx.lineTo(-15, 19); ctx.closePath(); ctx.fill();
+        ctx.shadowBlur = 0; ctx.strokeStyle = c.real ? 'rgba(255,255,255,' + (0.5 + 0.5 * hot) + ')' : 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1.4; ctx.stroke();
+        ctx.restore();
+      }
+    });
+  }
+  function drawPanelDynamic() { // when the flowers are all lit the paw decal pops: a quick scale bounce and a soft glow (no spinning)
+    if (wordT <= 0) return;
+    const { x, y } = PANEL, t = 1.4 - wordT, bounce = t < 0.45 ? 1 + 0.5 * Math.sin(t / 0.45 * Math.PI) : 1, fade = Math.min(1, wordT / 0.5);
+    const g = ctx.createRadialGradient(x, y, 4, x, y, 64); g.addColorStop(0, 'rgba(255,236,140,' + 0.6 * fade + ')'); g.addColorStop(1, 'rgba(255,236,140,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 64, 0, 7); ctx.fill();
+    ctx.save(); ctx.translate(x, y); ctx.scale(bounce, bounce); paw(0, 0, 3.1, 'rgba(255,214,90,' + (0.7 + 0.3 * fade) + ')', 'rgba(52,110,48,0.55)'); ctx.restore();
+  }
+  function drawPortal(o) { // the twin burrows: a flat top-down ring with a grassy rim, a brown soil ring and a black opening; only the mouth acts. Brown rim for burrow 9, mossy green rim for 10
+    const p = o.pulse, k = 1 + 0.1 * p, moss = o.rim === 'moss';
+    ctx.save(); ctx.translate(o.x, o.y); ctx.scale(k, k);
+    shadow(1, 12, 22, 6, 0.26);
+    blob(0, 1, 20, 17.5, moss ? ['#d6f79f', '#92d86c', '#4fa64a'] : ['#f0cc92', '#c8924f', '#8e5d31'], 2.8);        // the rim
+    blob(0, 1, 14, 12.2, ['#c58c55', '#8f5a33', '#5f3b20'], 2.2);                                                 // the soil ring
+    ctx.fillStyle = vgrad(-8, 12, ['#3a2216', '#150b06', '#000']); ctx.beginPath(); ctx.ellipse(0, 2.2, 9, 7.6, 0, 0, 7); ctx.fill(); stroke(2.2);   // the mouth
+    ctx.strokeStyle = 'rgba(232,170,110,0.55)'; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.ellipse(0, 1.2, 11.5, 9.8, 0, 3.5, 5.9); ctx.stroke();       // a lit lip on the far side of the soil
+    shine(-9, -9, 6, 2.2, -0.5, 0.5);
+    if (moss) { tuft(-17, 12, 0.55); tuft(15, 13, 0.5); tuft(2, -15, 0.45); } else { for (const [x, y, r] of [[-15, 8, 2.6], [14, 10, 2.2], [-6, -14, 2]]) { ctx.fillStyle = vgrad(y - r, y + r, ['#f3ede0', '#d6cbb6', '#a89c86']); ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.7, 0, 0, 7); ctx.fill(); stroke(1.2, 'rgba(31,42,74,0.5)'); } tuft(17, 12, 0.5); }
+    if (p > 0) { ctx.strokeStyle = 'rgba(190,240,150,' + p + ')'; ctx.lineWidth = 3.5; ctx.beginPath(); ctx.arc(0, 2, 22 + (1 - p) * 12, 0, 7); ctx.stroke(); }
+    ctx.restore();
+  }
+  function drawPost(o) { // a fat wooden wedge like Waluigi's posts: the tall side by the wall, the long face sloping down to the centre, a bevelled top, a rounded foot, a thick base
+    const P = o.pts, WALL = 14, xs = P.map(p => p[0]), x0 = Math.min(...xs), x1 = Math.max(...xs), yb = Math.max(...P.map(p => p[1])), dir = P[0][0] < P[1][0] ? 1 : -1;   // dir 1: the wall is on the left
+    shadow((x0 + x1) / 2 + 3, yb + WALL + 3, 32, 6, 0.3);
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    const path = dy => { ctx.beginPath(); P.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1] + dy) : ctx.moveTo(p[0], p[1] + dy))); ctx.closePath(); };
+    const wg = ctx.createLinearGradient(x0, 0, x1, 0); wg.addColorStop(dir > 0 ? 0 : 1, C.bark[1]); wg.addColorStop(dir > 0 ? 0.6 : 0.4, C.bark[2]); wg.addColorStop(dir > 0 ? 1 : 0, '#4a2f1b');
+    for (let dy = WALL; dy >= 1; dy -= 1.5) { path(dy); ctx.fillStyle = wg; ctx.fill(); }   // the thick base: the outline pushed down
+    path(WALL); stroke(4);
+    const lo = P.reduce((a, p) => (p[0] < a[0] ? p : a)), hi = P.reduce((a, p) => (p[0] > a[0] ? p : a));
+    ctx.beginPath(); ctx.moveTo(lo[0], lo[1]); ctx.lineTo(lo[0], lo[1] + WALL); ctx.moveTo(hi[0], hi[1]); ctx.lineTo(hi[0], hi[1] + WALL); stroke(4);
+    ctx.save(); path(WALL); ctx.clip(); ctx.strokeStyle = 'rgba(40,24,12,0.38)'; ctx.lineWidth = 1.5; for (let x = x0 + 7; x < x1; x += 9) { ctx.beginPath(); ctx.moveTo(x, yb + 2); ctx.lineTo(x - 1, yb + WALL); ctx.stroke(); }
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.fillRect(x0, yb, x1 - x0, 3); ctx.restore();
+    const tg = ctx.createLinearGradient(0, P[0][1], 0, yb); tg.addColorStop(0, C.wood[0]); tg.addColorStop(0.55, C.wood[1]); tg.addColorStop(1, C.wood[2]);   // the top face: warm wood
+    path(0); ctx.fillStyle = tg; ctx.fill(); stroke(4);
+    ctx.save(); path(0); ctx.clip();
+    const cx = P.reduce((a, p) => a + p[0], 0) / P.length, cy = P.reduce((a, p) => a + p[1], 0) / P.length;
+    ctx.beginPath(); P.forEach((p, i) => { const q = [cx + (p[0] - cx) * 0.76, cy + (p[1] - cy) * 0.76]; if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); ctx.closePath();
+    ctx.fillStyle = 'rgba(255,236,190,0.28)'; ctx.fill(); ctx.strokeStyle = 'rgba(120,76,40,0.32)'; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.strokeStyle = 'rgba(120,76,40,0.3)'; ctx.lineWidth = 1.4; for (const f of [0.3, 0.55, 0.8]) { const y = P[0][1] + (yb - P[0][1]) * f; ctx.beginPath(); ctx.moveTo(x0 - 2, y); ctx.lineTo(x1 + 2, y - 1.5); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(P[0][0] + dir * 2, P[0][1] + 3); ctx.lineTo(P[P.length - 1][0] + dir * 2, P[P.length - 1][1]); ctx.stroke();   // lit outer edge
+    ctx.restore();
+    ctx.beginPath(); ctx.moveTo(P[1][0], P[1][1]); ctx.lineTo(P[2][0], P[2][1]);                  // the bounce band along the long sloping face
+    ctx.strokeStyle = C.line; ctx.lineWidth = 8.5; ctx.stroke(); ctx.strokeStyle = o.pulse > 0 ? '#fff6b8' : '#ffd36b'; ctx.lineWidth = 4.8; ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(P[1][0] - dir * 3 + dir * 3, P[1][1] + 4); ctx.lineTo(P[2][0] - dir * 3, P[2][1] - 3); ctx.stroke();
+    blob((P[0][0] + P[1][0]) / 2, P[0][1] + 4, 8, 5, C.leaf, 2, true);                             // moss on the tall end
+    blob(x0 + (dir > 0 ? 24 : x1 - x0 - 24), yb - 14, 5, 3.8, C.leaf, 1.7);
+    tuft(P[4][0] + dir * 0, yb + WALL + 2, 0.6);
+  }
+  function drawObstacle(o) { // rock / stump, free-standing on the grass: solid, bounce only
+    const p = o.pulse, k = 1 + 0.1 * p, s = o.r / (o.kind === 'rock' ? 22 : 20);
+    ctx.save(); ctx.translate(o.x, o.y); ctx.scale(k * s, k * s); ctx.translate(-o.x, -o.y);
+    const lw = a => a / s;                                                                 // keep outlines the same thickness at every size
+    if (o.kind === 'rock') {
+      // an angular, warm grey-brown boulder with a flat base, so it never reads as a ball
+      shadow(o.x + 4, o.y + 19, 24, 6, 0.3);
+      const P = [[-21, 9], [-18, -8], [-7, -19], [8, -20], [19, -10], [22, 7], [13, 17], [-11, 18]];
+      const rock = () => { ctx.beginPath(); P.forEach((q, i) => (i ? ctx.lineTo(o.x + q[0], o.y + q[1]) : ctx.moveTo(o.x + q[0], o.y + q[1]))); ctx.closePath(); };
+      ctx.lineJoin = 'round'; rock(); ctx.fillStyle = vgrad(o.y - 20, o.y + 18, ['#e4dccf', '#b3a899', '#74695c']); ctx.fill(); stroke(lw(3.2));
+      ctx.fillStyle = 'rgba(255,255,255,0.28)'; ctx.beginPath(); ctx.moveTo(o.x - 18, o.y - 8); ctx.lineTo(o.x - 7, o.y - 19); ctx.lineTo(o.x + 8, o.y - 20); ctx.lineTo(o.x + 2, o.y - 6); ctx.closePath(); ctx.fill();   // lit top facet
+      ctx.fillStyle = 'rgba(60,45,30,0.22)'; ctx.beginPath(); ctx.moveTo(o.x + 22, o.y + 7); ctx.lineTo(o.x + 13, o.y + 17); ctx.lineTo(o.x - 11, o.y + 18); ctx.lineTo(o.x + 2, o.y + 6); ctx.closePath(); ctx.fill(); // shaded bottom facet
+      ctx.strokeStyle = 'rgba(31,42,74,0.4)'; ctx.lineWidth = lw(1.6); ctx.beginPath(); ctx.moveTo(o.x + 2, o.y - 6); ctx.lineTo(o.x - 18, o.y - 8); ctx.moveTo(o.x + 2, o.y - 6); ctx.lineTo(o.x + 8, o.y - 20); ctx.moveTo(o.x + 2, o.y - 6); ctx.lineTo(o.x + 4, o.y + 7); ctx.stroke();
+      blob(o.x + 8, o.y - 17, 8, 4.4, C.leaf, lw(2)); tuft(o.x + 17, o.y + 18, 0.8); tuft(o.x - 16, o.y + 18, 0.7);
+    } else {
+      const r = 20, y = o.y - 4;
+      shadow(o.x - 3, o.y + 16, r + 2, 5.5, 0.28);
+      ctx.fillStyle = vgrad(y, y + r * 0.9, C.bark); ctx.beginPath(); ctx.moveTo(o.x - r, y); ctx.lineTo(o.x - r, y + r * 0.62); ctx.quadraticCurveTo(o.x, y + r * 1.5, o.x + r, y + r * 0.62); ctx.lineTo(o.x + r, y); ctx.closePath(); ctx.fill(); stroke(lw(2.8));
+      blob(o.x, y, r, r * 0.8, ['#f4d9a2', '#d9a96a', '#b98348'], lw(2.8));
+      ctx.strokeStyle = 'rgba(122,82,48,0.6)'; ctx.lineWidth = lw(1.3);
+      ctx.beginPath(); ctx.ellipse(o.x, y, r * 0.62, r * 0.5, 0, 0, 7); ctx.stroke(); ctx.beginPath(); ctx.ellipse(o.x, y, r * 0.28, r * 0.22, 0, 0, 7); ctx.stroke();
+      blob(o.x - r * 0.55, y - r * 0.55, 6.4, 3.8, C.leaf, lw(1.8)); tuft(o.x - r + 3, o.y + r * 0.85, 0.7);
+    }
+    ctx.restore();
+  }
+  function drawBumper(o) { // mushroom, tilted about its foot; the collision ellipse (bumperShape) is this cap
+    const p = o.pulse, k = o.r / 24, sx = 1 + 0.2 * p, sy = 1 - 0.16 * p, sh = bumperShape(o);
+    shadow(o.x + 2 * k, o.y + 22 * k, 23 * k, 6 * k);
+    ctx.save(); ctx.translate(o.x, o.y + 20 * k); ctx.rotate(o.tilt || 0); ctx.scale(sx * k, sy * k);
+    ctx.fillStyle = vgrad(-18, 0, ['#fffaf0', '#f6e6c2', '#e3c88f']); ctx.beginPath(); ctx.moveTo(-8, -18); ctx.lineTo(-10, -3); ctx.quadraticCurveTo(0, 5, 10, -3); ctx.lineTo(8, -18); ctx.closePath(); ctx.fill(); stroke(2.8);
+    ctx.fillStyle = vgrad(-44, -14, C.red); ctx.beginPath(); ctx.moveTo(-25, -19); ctx.bezierCurveTo(-27, -50, 27, -50, 25, -19); ctx.bezierCurveTo(14, -12, -14, -12, -25, -19); ctx.closePath(); ctx.fill(); stroke(3.2);
+    for (const [x, y, r] of [[-11, -33, 5], [6, -38, 4.6], [15, -27, 3.6], [-2, -26, 3.2], [-19, -24, 2.8]]) { ctx.fillStyle = '#fffdf6'; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); stroke(1.2, 'rgba(31,42,74,0.5)'); }
+    shine(-12, -41, 9, 3.2, -0.45, 0.6);
+    ctx.restore();
+    tuft(o.x - 14 * k, o.y + 22 * k, 0.8 * k); tuft(o.x + 14 * k, o.y + 22 * k, 0.8 * k);
+    if (p > 0) { // glow and sparks where it got hit
+      ctx.fillStyle = 'rgba(255,240,170,' + 0.45 * p + ')'; ctx.beginPath(); ctx.arc(sh.cx, sh.cy, (28 + 6 * (1 - p)) * k, 0, 7); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,' + p + ')'; ctx.lineWidth = 2.5;
+      for (let i = 0; i < 6; i++) { const a = i * 1.047 + 0.3, r0 = (28 + 6 * (1 - p)) * k, r1 = r0 + 7; ctx.beginPath(); ctx.moveTo(sh.cx + Math.cos(a) * r0, sh.cy + Math.sin(a) * r0); ctx.lineTo(sh.cx + Math.cos(a) * r1, sh.cy + Math.sin(a) * r1); ctx.stroke(); }
+    }
+  }
+  const mixC = (h, to, a) => { const n = parseInt(h.slice(1), 16), m = (x, y) => Math.round(x + (y - x) * a); return 'rgb(' + m(n >> 16 & 255, to >> 16 & 255) + ',' + m(n >> 8 & 255, to >> 8 & 255) + ',' + m(n & 255, to & 255) + ')'; };
+  function drawFlower(f) { // closed teardrop bud in the colour the flower will become; it opens upward, in place, into a small bloom of the same footprint
+    ctx.save(); ctx.translate(f.x, f.y); ctx.scale(1.3, 1.3); ctx.translate(-f.x, -f.y);
+    const k = f.bloom, x = f.x, y = f.y, tone = [mixC(f.color, 0xffffff, 0.5), f.color, mixC(f.color, 0x000000, 0.3)];
+    shadow(x + 1, y + 11, 12, 3.6, 0.2);
+    ctx.fillStyle = C.leaf[2]; for (const sx of [-1, 1]) { ctx.beginPath(); ctx.ellipse(x + sx * 8, y + 7, 6.4, 3, sx * 0.5, 0, 7); ctx.fill(); stroke(1.4); }
+    if (k < 1) { // teardrop bud: pointed top, round bottom
+      ctx.globalAlpha = 1 - k;
+      ctx.beginPath(); ctx.moveTo(x, y - 13);
+      ctx.bezierCurveTo(x + 3, y - 7, x + 8.5, y - 2, x + 8.5, y + 3); ctx.bezierCurveTo(x + 8.5, y + 7.5, x + 4.5, y + 9.5, x, y + 9.5);
+      ctx.bezierCurveTo(x - 4.5, y + 9.5, x - 8.5, y + 7.5, x - 8.5, y + 3); ctx.bezierCurveTo(x - 8.5, y - 2, x - 3, y - 7, x, y - 13); ctx.closePath();
+      const g = ctx.createRadialGradient(x - 3, y - 4, 1, x, y, 13); g.addColorStop(0, tone[0]); g.addColorStop(0.55, tone[1]); g.addColorStop(1, tone[2]);
+      ctx.fillStyle = g; ctx.fill(); stroke(1.7);
+      shine(x - 3.2, y - 2.5, 1.8, 4.2, -0.25, 0.75);
+      ctx.fillStyle = C.leaf[1]; for (const sx of [-1, 1]) { ctx.beginPath(); ctx.ellipse(x + sx * 4.6, y + 7.4, 3.6, 1.8, sx * 0.6, 0, 7); ctx.fill(); stroke(1.2); } // small sepals hugging the base
+      ctx.globalAlpha = 1;
+    }
+    if (k > 0) { // five glossy petals and a gold centre, rising from the bud's own spot
+      const cy = y - 2 + (1 - k) * 5;
+      for (let p = 0; p < 5; p++) {
+        const a = p * 1.2566 - 1.5708;
+        blob(x + Math.cos(a) * 5.5 * k, cy + Math.sin(a) * 5.5 * k, 4.8 * k, 4.8 * k, [tone[0], f.color, tone[2]], 1.5 * k, true);
+      }
+      blob(x, cy, 3.5 * k, 3.5 * k, C.gold, 1.4, true);
+    }
+    ctx.restore();
+  }
+  function drawFlipper(f) {
+    ctx.save(); ctx.translate(f.px, f.py); ctx.scale(f.s, 1); ctx.rotate(f.a);
+    const L = f.len, r0 = FL.r0, r1 = FL.r1;
+    const body = () => { ctx.beginPath(); ctx.moveTo(0, -r0); ctx.lineTo(L, -r1); ctx.arc(L, 0, r1, -Math.PI / 2, Math.PI / 2); ctx.lineTo(0, r0); ctx.arc(0, 0, r0, Math.PI / 2, Math.PI * 1.5); ctx.closePath(); };
+    ctx.save(); ctx.translate(1, 6); ctx.fillStyle = 'rgba(20,45,40,0.25)'; body(); ctx.fill(); ctx.restore();
+    ctx.fillStyle = vgrad(-r0, r0, ['#ffd08a', '#e9a24f', '#b9733a']); body(); ctx.fill(); stroke(3.2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(r0 * 0.9, -r0 * 0.45); ctx.lineTo(L - 3, -r1 * 0.4); ctx.stroke();
+    ctx.strokeStyle = 'rgba(122,70,30,0.35)'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(r0 + 3, r0 * 0.25); ctx.lineTo(L - 4, r1 * 0.2); ctx.stroke();
+    blob(0, 0, 4.6, 4.6, C.steel, 2); // bolt
+    ctx.restore();
+  }
+  function drawBall(b) {
+    const k = Math.min(1, b.age / 0.15), r = R * (0.4 + 0.6 * k);
+    shadow(b.x + 3, b.y + 7, r * 0.95, r * 0.5, 0.28);
+    if (b.wet) { ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.ellipse(b.x, b.y + 6, r * (1.3 + 0.25 * Math.sin(clock * 9)), r * 0.7, 0, 0, 7); ctx.stroke(); }
+    blob(b.x, b.y, r, r, BALL, 1.8, false);                                   // cool grey metal with a thin dark outline, so it never merges with white shapes
+    shine(b.x - r * 0.3, b.y - r * 0.4, r * 0.3, r * 0.17, -0.5, 0.8);
+  }
+
+  // ---------- the lion and his cage ----------
+  // The lion is drawn around his own origin (the centre of his mane), scaled by k. mood: 'sleep', 'worried' (wide eyes) or 'happy' (cheering).
+  // tw (optional) is a small twitch in progress: { kind: 'ear' | 'eye' | 'shift', p: 0..1 }.
+  function drawLion(x, y, k, mood, drop, tw) {
+    const s = Math.sin(clock * 1.6), twp = tw ? Math.sin(tw.p * Math.PI) : 0;               // s: slow breathing
+    ctx.save(); ctx.translate(x + (tw && tw.kind === 'shift' ? twp * 2.6 : 0), y + 30 * k); ctx.scale(k * (1 - 0.007 * s), k * (1 + 0.017 * s)); ctx.rotate(tw && tw.kind === 'shift' ? twp * 0.05 : 0); ctx.translate(0, -30);
+    shadow(0, 38, 24, 5, 0.3);
+    // tail curling out behind, with a tuft
+    ctx.beginPath(); ctx.moveTo(14, 31); ctx.quadraticCurveTo(34, 34, 33, 18); ctx.lineWidth = 4.2; ctx.strokeStyle = C.line; ctx.lineCap = 'round'; ctx.stroke(); ctx.lineWidth = 1.8; ctx.strokeStyle = C.fur[2]; ctx.stroke();
+    blob(33, 15, 4.6, 5.6, C.mane, 1.8);
+    blob(0, 28, 17, 11, C.fur, 2.2);                                                       // the small body, tucked below the head
+    for (let i = 0; i < 12; i++) { const a = i * 0.5236 + 0.2; blob(Math.cos(a) * 24, Math.sin(a) * 23, 9.6, 9.6, C.mane, 2); }   // darker mane layer, scalloped edge
+    for (const sx of [-1, 1]) { // ears with pink inners (one can wiggle)
+      const wig = tw && tw.kind === 'ear' && sx === 1 ? Math.sin(tw.p * 22) * 0.32 * (1 - tw.p) : 0;
+      ctx.save(); ctx.translate(sx * 17, -17); ctx.rotate(wig); blob(sx * 5, -6, 7.4, 7.4, C.fur, 2); ctx.fillStyle = '#ff9aa8'; ctx.beginPath(); ctx.ellipse(sx * 5, -5.6, 3.8, 3.8, 0, 0, 7); ctx.fill(); ctx.restore();
+    }
+    for (let i = 0; i < 11; i++) { const a = i * 0.5712 + 0.5; blob(Math.cos(a) * 20.5, Math.sin(a) * 19.5 + 1, 7.4, 7.4, C.mane2, 1.6); }   // lighter mane tufts round the face
+    blob(0, 2, 22, 19, C.fur, 2.2, true);                                                  // the big face
+    ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.beginPath(); ctx.ellipse(0, 10, 12.5, 8.4, 0, 0, 7); ctx.fill();   // cream muzzle
+    ctx.fillStyle = '#e06b7a'; ctx.beginPath(); ctx.moveTo(-4.2, 3.4); ctx.quadraticCurveTo(0, 1.6, 4.2, 3.4); ctx.quadraticCurveTo(2.2, 7.6, 0, 7.8); ctx.quadraticCurveTo(-2.2, 7.6, -4.2, 3.4); ctx.fill(); stroke(1.6);   // nose
+    ctx.fillStyle = 'rgba(255,120,150,' + (mood === 'happy' ? 0.75 : 0.55) + ')'; for (const sx of [-1, 1]) { ctx.beginPath(); ctx.ellipse(sx * 15, 8.5, 4.4, 3, 0, 0, 7); ctx.fill(); }   // blush
+    ctx.lineCap = 'round'; ctx.strokeStyle = C.line;
+    for (const sx of [-1, 1]) {
+      const ex = sx * 9, ey = -3.5, open = mood !== 'sleep' || (tw && tw.kind === 'eye' && sx === -1 && twp > 0.45);
+      if (mood === 'sleep' && !open) { ctx.lineWidth = 2.3; ctx.beginPath(); ctx.arc(ex, ey - 1.5, 4.2, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke(); }
+      else if (mood === 'happy') { ctx.lineWidth = 2.3; ctx.beginPath(); ctx.arc(ex, ey + 3.4, 4.2, 1.15 * Math.PI, 1.85 * Math.PI); ctx.stroke(); }
+      else {
+        const big = mood === 'worried';
+        ctx.fillStyle = C.line; ctx.beginPath(); ctx.ellipse(ex, ey, big ? 4.2 : 3.2, big ? 5.4 : 3.8, 0, 0, 7); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex - 1.3, ey - 2, 1.7, 0, 7); ctx.fill(); ctx.beginPath(); ctx.arc(ex + 1.4, ey + 1.8, 1, 0, 7); ctx.fill();
+        if (big) { ctx.lineWidth = 1.9; ctx.strokeStyle = C.line; ctx.beginPath(); ctx.moveTo(sx * 13.5, -9.5); ctx.lineTo(sx * 4.6, -13.4); ctx.stroke(); }   // worried brow, inner end raised
+      }
+    }
+    ctx.lineWidth = 1.7; ctx.strokeStyle = C.line; ctx.beginPath();
+    if (mood === 'happy') { ctx.fillStyle = '#7a2a3a'; ctx.moveTo(-6.5, 10.4); ctx.quadraticCurveTo(0, 22, 6.5, 10.4); ctx.quadraticCurveTo(0, 11.8, -6.5, 10.4); ctx.fill(); ctx.stroke(); ctx.fillStyle = '#ff8fa3'; ctx.beginPath(); ctx.ellipse(0, 16, 3.4, 2.3, 0, 0, 7); ctx.fill(); }
+    else if (mood === 'sleep') { ctx.moveTo(-4.6, 10.6); ctx.quadraticCurveTo(-2.2, 13.8, 0, 10.8); ctx.quadraticCurveTo(2.2, 13.8, 4.6, 10.6); ctx.stroke(); }
+    else { ctx.moveTo(-4.6, 13.6); ctx.quadraticCurveTo(0, 9.4, 4.6, 13.6); ctx.stroke(); }
+    for (const sx of [-1, 1]) { // chin resting on two paws
+      blob(sx * 11, 24, 8.6, 5.8, C.fur, 2.1);
+      ctx.strokeStyle = 'rgba(122,70,30,0.55)'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(sx * 11 - 2.8, 26); ctx.lineTo(sx * 11 - 2.8, 28.6); ctx.moveTo(sx * 11 + 2.8, 26); ctx.lineTo(sx * 11 + 2.8, 28.6); ctx.stroke();
+    }
+    if (mood === 'worried' && drop) { ctx.fillStyle = '#8fd3ff'; ctx.beginPath(); ctx.moveTo(24, -14); ctx.quadraticCurveTo(29, -6, 24, -3); ctx.quadraticCurveTo(19, -6, 24, -14); ctx.fill(); stroke(1.4); }   // sweat drop
+    if (mood === 'sleep') { const t = (clock * 0.7) % 1; ctx.globalAlpha = 1 - t; ctx.font = '800 15px ' + FONT; ctx.fillStyle = '#ffffff'; ctx.strokeStyle = C.line; ctx.lineWidth = 3; ctx.textAlign = 'left'; ctx.strokeText('z', 26, -22 - t * 16); ctx.fillText('z', 26, -22 - t * 16); ctx.globalAlpha = 1; }   // the floating Z
+    ctx.restore();
+  }
+
+  // the fence: a ring of slats round the lion, low at the front (below his chin) and tall at the back; one solid circle (cage.r) covers all of it
+  const CAGE_RX = 52, CAGE_RY = 19, CAGE_OY = 24, SLATS = 16, SLAT_FRONT = 7, SLAT_BACK = 50, LION_K = 0.96, GATE = { w: 34, h: 17 },   // pass 10: the lion is 20% smaller (1.2 -> 0.96) and set back inside the ring; the gate stands in the low front
+   SLAT_CRACK_ORDER = [3, 11, 0, 7, 13, 2, 9];
+  function slatPath(h) { if (h < 16) { rr(-5, -h, 10, h, 3.2); return; } ctx.beginPath(); ctx.moveTo(-5.2, 0); ctx.lineTo(-5.2, -h + 6); ctx.lineTo(0, -h); ctx.lineTo(5.2, -h + 6); ctx.lineTo(5.2, 0); ctx.closePath(); }   // tall slats are pointed, the low front posts are rounded: nothing spiky in front
+  function drawSlat(h, cracked, lit) {
+    const g = ctx.createLinearGradient(-4.6, 0, 4.6, 0); g.addColorStop(0, lit ? '#ffe0a8' : '#efbd78'); g.addColorStop(0.55, '#c98445'); g.addColorStop(1, '#8f5d33');
+    ctx.fillStyle = g; slatPath(h); ctx.fill(); stroke(2.2);
+    if (h >= 16) { ctx.strokeStyle = 'rgba(92,58,32,0.35)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(-1, -3); ctx.lineTo(-1.5, -h + 9); ctx.moveTo(1.6, -4); ctx.lineTo(1.2, -h + 12); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(-2.7, -Math.min(4, h * 0.4)); ctx.lineTo(-2.7, -(h < 16 ? h - 2.5 : h - 8)); ctx.stroke();
+    if (cracked) { ctx.strokeStyle = C.line; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(-4.4, -h * 0.55); ctx.lineTo(-1, -h * 0.5); ctx.lineTo(-2, -h * 0.4); ctx.lineTo(2, -h * 0.34); ctx.lineTo(4.4, -h * 0.3); ctx.stroke(); }
+  }
+  function slatPos(i) { const th = (i + 0.5) * (Math.PI * 2 / SLATS) + 0.1, sn = Math.sin(th); return { th, x: Math.cos(th) * CAGE_RX, y: sn * CAGE_RY, back: sn <= 0, h: SLAT_FRONT + (SLAT_BACK - SLAT_FRONT) * Math.pow(Math.max(0, -sn), 0.7) }; }
+  function drawRail(lift, part) { // part: 'back' (top half of the ring) or 'front'
+    for (const [lw, col] of [[6.5, C.line], [3.8, '#c58443']]) {
+      ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.beginPath();
+      ctx.ellipse(0, -lift, CAGE_RX, CAGE_RY, 0, part === 'back' ? Math.PI : 0, part === 'back' ? 2 * Math.PI : Math.PI); ctx.stroke();
+    }
+  }
+  function drawCage() { drawCageBody(); if (state !== 'won') drawHealthBar(); }
+  function heart(x, y, s) { ctx.beginPath(); ctx.moveTo(x, y + 6 * s); ctx.bezierCurveTo(x - 13 * s, y - 2 * s, x - 8 * s, y - 11 * s, x, y - 4.5 * s); ctx.bezierCurveTo(x + 8 * s, y - 11 * s, x + 13 * s, y - 2 * s, x, y + 6 * s); ctx.closePath(); }
+  function drawHealthBar() { // pass 10: heart icon + bar under the cage (5), centred, more than a ball width clear of the cage and of the trail; it overlaps nothing
+    const frac = cage.hp / GOAL.hp, bw = 56, hx = cage.x - 15, hy = cage.y + cage.r + 26;
+    ctx.fillStyle = '#2a3552'; rr(hx - 3, hy - 3, bw + 6, 16, 8); ctx.fill(); stroke(2.4);
+    if (frac > 0) {
+      const col = frac > 0.5 ? ['#c6f28a', '#79cc5c', '#4aa347'] : frac > 0.25 ? ['#ffe69a', '#ffc83d', '#c98a14'] : ['#ff9a8c', '#e04a3f', '#a82f2f'];
+      ctx.fillStyle = vgrad(hy, hy + 10, col); rr(hx, hy, Math.max(9, bw * frac), 10, 5); ctx.fill();
+      shine(hx + 9, hy + 2.5, Math.max(2, bw * frac * 0.3), 1.4, 0, 0.55);
+    }
+    const hxc = hx - 17, hyc = hy + 5, beat = 1 + 0.08 * Math.sin(clock * 6);
+    ctx.fillStyle = vgrad(hyc - 10, hyc + 7, ['#ff9aa8', '#e8465a', '#b02840']); heart(hxc, hyc, 1.25 * beat); ctx.fill(); stroke(2.4);
+    shine(hxc - 4, hyc - 4, 3, 1.6, -0.6, 0.8);
+  }
+  function drawCageGate(frac) { // the gate in the cage's front: a frame, vertical bars and a small latch. Damage tilts it and cracks a post. Drawn in the cage's own coordinates (the ring's centre at 0, 0)
+    const w = GATE.w / 2, h = GATE.h, y0 = CAGE_RY + 1, tilt = frac < 0.5 ? 0.06 : 0;
+    ctx.save(); ctx.translate(0, y0); ctx.rotate(tilt); ctx.lineJoin = 'round';
+    shadow(1, 3, w + 4, 4, 0.22);
+    const post = x => { const g = ctx.createLinearGradient(x - 3, 0, x + 3, 0); g.addColorStop(0, '#f4c98a'); g.addColorStop(0.55, '#c98445'); g.addColorStop(1, '#8f5d33'); ctx.fillStyle = g; rr(x - 3.2, -h - 1, 6.4, h + 3, 2.4); ctx.fill(); stroke(2.2); };
+    for (let k = -3; k <= 3; k++) { if (frac < 0.25 && k === 1) continue; const x = k * 4.4, g = ctx.createLinearGradient(x - 1.4, 0, x + 1.4, 0); g.addColorStop(0, '#ffe0a8'); g.addColorStop(1, '#c98445'); ctx.fillStyle = g; rr(x - 1.5, -h + 3, 3, h - 3, 1.2); ctx.fill(); stroke(1.5); }   // the bars
+    post(-w); post(w);
+    ctx.fillStyle = vgrad(-h - 2, -h + 5, ['#f4c98a', '#c98445', '#8f5d33']); rr(-w - 3.2, -h - 3, 2 * w + 6.4, 5.4, 2.4); ctx.fill(); stroke(2.2);   // the top bar
+    ctx.fillStyle = vgrad(-h * 0.62, -h * 0.3, C.gold); rr(w - 9.5, -h * 0.62, 8, 6, 1.6); ctx.fill(); stroke(1.6);                                      // the latch box on the right post
+    ctx.fillStyle = '#5c3a20'; ctx.beginPath(); ctx.arc(w - 5.5, -h * 0.62 + 3, 1.1, 0, 7); ctx.fill();                                               // the latch pin
+    if (frac < 0.75) { ctx.strokeStyle = C.line; ctx.lineWidth = 1.4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-w - 2.6, -h * 0.7); ctx.lineTo(-w, -h * 0.55); ctx.lineTo(-w - 2.2, -h * 0.42); ctx.stroke(); }   // a crack in the left post
+    ctx.restore();
+  }
+  function drawHelp() { // the Help bubble: a small square speech box with a tiny tail pointing down at the lion; drawn under the ball, so the ball is never hidden
+    if (state !== 'play' || helpT <= 0) return;
+    const a = Math.max(0, Math.min(1, helpT / HELP.fade, (helpDur - helpT) / 0.25 + 0.01)), x = cage.x + 1, y = cage.y - 80 + Math.sin(clock * 3.2) * 1, w = 42, h = 22;
+    ctx.save(); ctx.globalAlpha = a; ctx.lineJoin = 'round';
+    shadow(x + 1, y + h / 2 + 10, 20, 3.4, 0.2);
+    ctx.fillStyle = '#fffaf0'; ctx.beginPath(); ctx.moveTo(x - 5, y + h / 2 - 0.5); ctx.lineTo(x, y + h / 2 + 9); ctx.lineTo(x + 5, y + h / 2 - 0.5); ctx.closePath(); ctx.fill(); stroke(2.4);   // the tail
+    rr(x - w / 2, y - h / 2, w, h, 5); ctx.fill(); stroke(2.6);
+    ctx.fillStyle = '#fffaf0'; ctx.fillRect(x - 4.4, y + h / 2 - 2.6, 8.8, 4);                                                                                                     // hide the outline where tail meets box
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '800 16px ' + FONT; ctx.fillStyle = C.line; ctx.fillText('Help', x, y + 1);
+    ctx.restore(); ctx.textBaseline = 'alphabetic';
+  }
+  function drawCageBody() {
+    const frac = cage.hp / GOAL.hp, bx = cage.x, by = cage.y + CAGE_OY;
+    if (state === 'won') {
+      const t = celebT;
+      shadow(cage.x, cage.y + 36, 34, 7, 0.22 * Math.max(0, 1 - t));
+      for (let i = 0; i < SLATS; i++) { // the fence falls apart
+        const s = slatPos(i), vx = Math.cos(s.th) * 170, vy = -170 + Math.sin(s.th) * 30;
+        const px = bx + s.x + vx * t, py = by + s.y + vy * t + 520 * t * t;
+        ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, 1.8 - t)); ctx.translate(px, py); ctx.rotate(t * (i % 2 ? 7 : -6)); drawSlat(s.h, false); ctx.restore();
+      }
+      drawLion(cage.x, cage.y - 2 - Math.abs(Math.sin(celebT * 7)) * 16, 1.15, "happy");
+      return;
+    }
+    const wob = Math.sin(clock * 55) * 2.2 * cage.pulse;
+    shadow(bx + 2, by + CAGE_RY + 9, CAGE_RX + 12, 9, 0.28);
+    ctx.save(); ctx.translate(bx + wob, by);
+    const cracks = Math.floor((1 - frac) * 6), crooked = frac < 0.5 ? [1, 5, 9, 14] : [], missing = frac < 0.25 ? 4 : -1;
+    const slat = i => { const s = slatPos(i); if (i === missing) return; ctx.save(); ctx.translate(s.x, s.y); if (crooked.includes(i)) ctx.rotate((i % 2 ? 0.16 : -0.14)); drawSlat(s.h, SLAT_CRACK_ORDER.slice(0, cracks).includes(i), cage.pulse > 0.3); ctx.restore(); };
+    drawRail(12, 'back'); drawRail(26, 'back');
+    for (let i = 0; i < SLATS; i++) if (slatPos(i).back) slat(i);
+    const sq = Math.sin(clock * 40) * 0.07 * cage.pulse, mood = cage.worry > 0 || frac < 0.3 ? 'worried' : 'sleep';
+    ctx.save(); ctx.translate(0, -CAGE_OY - 5); ctx.scale(1 + sq, 1 - sq);
+    drawLion(0, 0, LION_K, mood, frac < 0.35, cage.tw ? { kind: cage.tw.kind, p: cage.tw.t / TWITCH.dur } : null); ctx.restore();
+    drawRail(4, 'front');
+    for (let i = 0; i < SLATS; i++) if (!slatPos(i).back && Math.abs(slatPos(i).x) > GATE.w / 2 + 3) slat(i);   // the low front posts, except where the gate stands
+    drawCageGate(frac);
+    ctx.restore();
+  }
+
+  function panel(title, sub, prompt) {
+    ctx.save(); tablePath(); ctx.clip(); ctx.fillStyle = 'rgba(15,30,45,0.55)'; ctx.fillRect(0, -TOPADD, W, H + TOPADD); ctx.restore();
+    shadow(W / 2, 520, 150, 12, 0.3);
+    ctx.fillStyle = vgrad(318, 510, C.wood); rr(W / 2 - 154, 318, 308, 188, 28); ctx.fill(); stroke(4);
+    ctx.fillStyle = '#fff6e2'; rr(W / 2 - 142, 330, 284, 164, 20); ctx.fill(); stroke(2.5, 'rgba(31,42,74,0.6)');
+    ctx.textAlign = 'center'; ctx.font = '800 34px ' + FONT;
+    ctx.lineWidth = 7; ctx.strokeStyle = C.line; ctx.lineJoin = 'round'; ctx.strokeText(title, W / 2, 388); ctx.fillStyle = '#ffd84d'; ctx.fillText(title, W / 2, 388);
+    ctx.fillStyle = '#5c3a20'; ctx.font = '600 17px ' + FONT; ctx.fillText(sub, W / 2, 424);
+    if (prompt) { ctx.fillStyle = vgrad(448, 478, C.gold); rr(W / 2 - 96, 446, 192, 34, 17); ctx.fill(); stroke(2.5); ctx.fillStyle = C.line; ctx.font = '800 18px ' + FONT; ctx.fillText(prompt, W / 2, 470); }
+  }
+
+  function draw() {
+    if (!tableBg) buildBg();
+    if (!screenBg) buildScreenBg();
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, flat.width, flat.height);
+    ctx.drawImage(tableBg, 0, 0);
+    ctx.setTransform(RS, 0, 0, RS, MX * RS, OY * RS);
+
+    drawRiverAnim(); drawPanelDynamic(); drawChevrons();
+    portals.forEach(drawPortal); flowers.forEach(drawFlower); drawAnimals();
+    posts.forEach(drawPost); obstacles.forEach(drawObstacle); bumpers.forEach(drawBumper);
+    drawCage(); drawHelp();
+    flippers.forEach(drawFlipper);
+    for (const b of balls) if (!b.pipe) drawBall(b);
+    drawLip();
+
+    for (const p of particles) { ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 2)); ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, 3.2, 0, 7); ctx.fill(); }
+    ctx.globalAlpha = 1;
+
+    if (banner) { // power-up banner
+      const k = Math.min(1, (1.6 - banner.t) / 0.2), pop = 1 + 0.25 * (1 - k), a = Math.min(1, banner.t / 0.4);
+      ctx.save(); ctx.translate(W / 2, 300); ctx.scale(pop, pop); ctx.globalAlpha = a;
+      ctx.font = '800 44px ' + FONT; ctx.textAlign = 'center'; ctx.lineJoin = 'round';
+      ctx.lineWidth = 9; ctx.strokeStyle = C.line; ctx.strokeText(banner.text, 0, 0);
+      ctx.fillStyle = '#ffd84d'; ctx.fillText(banner.text, 0, 0); ctx.restore();
+    }
+
+    // balls left, top-left corner pocket
+    for (let i = 0; i < GOAL.balls; i++) {
+      const x = 28 + i * 24, y = -26;
+      if (i < ballsLeft) { shadow(x + 1, y + 8, 7, 3, 0.25); blob(x, y, 8, 8, BALL, 1.8); shine(x - 2.5, y - 3.5, 2.6, 1.5, -0.5, 0.8); }
+      else { ctx.strokeStyle = 'rgba(31,42,74,0.35)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 7.5, 0, 7); ctx.stroke(); }
+    }
+
+    // first-run hint
+    if (!started && hintT > 0) {
+      ctx.fillStyle = 'rgba(255,248,230,0.85)'; ctx.font = '700 17px ' + FONT; ctx.textAlign = 'center';
+      ctx.fillText("← TAP LEFT", 84, H - 16); ctx.fillText("TAP RIGHT →", W - 84, H - 16);
+    }
+
+    // pause button, top-right corner pocket
+    shadow(PAUSE.x + 1, PAUSE.y + 22, 17, 4, 0.2);
+    blob(PAUSE.x, PAUSE.y, 19, 19, ['#fff6e2', '#f4dcae', '#d9b57a'], 2.8);
+    ctx.fillStyle = C.line;
+    if (paused) { ctx.beginPath(); ctx.moveTo(PAUSE.x - 4.5, PAUSE.y - 8); ctx.lineTo(PAUSE.x + 8, PAUSE.y); ctx.lineTo(PAUSE.x - 4.5, PAUSE.y + 8); ctx.closePath(); ctx.fill(); }
+    else { rr(PAUSE.x - 7, PAUSE.y - 7.5, 5, 15, 2); ctx.fill(); rr(PAUSE.x + 2, PAUSE.y - 7.5, 5, 15, 2); ctx.fill(); }
+
+    if (state === 'won' && celebT > GOAL.celebrate) panel('LION FREED!', 'Broke the cage with ' + ballsLeft + (ballsLeft === 1 ? ' ball' : ' balls') + ' left', endReady() ? 'Tap to play again' : '');
+    if (state === 'lost') panel('OUT OF BALLS', 'The cage is still ' + Math.round(cage.hp) + '% strong', endReady() ? 'Tap to try again' : '');
+    if (paused) panel('PAUSED', 'Tap anywhere to resume', '');
+    project(); drawWaterfallAnim();
+  }
+
+
+  // ---------- loop ----------
+  let last = performance.now(), acc = 0;
+  function frame(now) {
+    const dt = Math.max(0, Math.min((now - last) / 1000, 1 / 20));
+    last = now;
+    if (!paused) {
+      syncFlippers();
+      acc += dt * TIME_SCALE; hintT -= dt; clock += dt;
+      while (acc >= DT) { step(DT); acc -= DT; }
+      if (state === 'won') celebT += dt; else if (state === 'lost') endT += dt;
+      if (banner) { banner.t -= dt; if (banner.t <= 0) banner = null; }
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i]; p.vy += 900 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+    }
+    draw();
+    requestAnimationFrame(frame);
+  }
+  resize();
+  requestAnimationFrame(frame);
+
+  // small hook for testing the feel from the console
+  window.__pp = { get ball() { return balls[0] || null; }, get balls() { return balls; }, flowers, get banner() { return banner; }, get pending() { return pending; }, flippers, bumpers, posts, obstacles, portals, segs, cage, RIVER, POOL, FROG, riverIn, riverOut, inPool, get animals() { return animals; }, get help() { return { t: helpT, idle: helpIdle, dur: helpDur }; }, HELP, HERD, KINDS, ANIMAL, PATH, PATH_LEN, pathPts, pathAt, stepHerd, animalLog, get animalHits() { return animalHits; }, forceHerd(type, dir) { animals = []; HERD.dir = -dir; spawnHerd(type); }, clearHerd(wait) { animals = []; HERD.wait = wait == null ? 1e9 : wait; }, ARROWS, ARROW, get arrowHits() { return arrowHits; }, get clock() { return clock; }, bumperShape, TUNNEL, drawPostPreview(c2d, k) { const real = ctx; ctx = c2d; c2d.setTransform(k, 0, 0, k, -86 * k, -516 * k); drawPost(posts[0]); ctx = real; }, GOAL, withCtx(c2d, fn) { const real = ctx; ctx = c2d; try { fn({ drawSheep, drawDeer, drawBunny, drawRiverStatic, drawRiverAnim, drawFrog, drawCliff, drawRiverOutside, drawCageBody, drawLion, tuft, drawPost, drawPortal, drawObstacle, drawBumper, drawFlipper, shadow, blob }); } finally { ctx = real; } }, pause: v => togglePause(v), get paused() { return paused; }, get drains() { return drains; }, get state() { return state; }, get ballsLeft() { return ballsLeft; }, setFlip, step, restart, hitCage };
+})();
+</script>
+
+</body></html>

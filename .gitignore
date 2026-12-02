@@ -1,0 +1,34 @@
+# dependencies and build output
+node_modules/
+dist/
+
+# secrets and local config
+.env
+.env.*
+.netlify/
+.claude/
+*.local
+
+# other people's reference images (Pinterest and elsewhere): never published
+References/
+references/
+Level Design/
+Forest/
+Animals/
+WALUIGI/
+
+# working files that are not part of the game
+/pinpaws/
+/pinpaws.zip
+/index.html
+/post-compare.png
+/_dev/
+*.zip
+
+# editor and OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/
