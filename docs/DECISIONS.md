@@ -14,10 +14,10 @@ Decisions made by Sandeep (the designer), with the reason where one was given. "
 - Name: PINPAWS (8 letters or fewer, because the lit letters spell it).
 - Goal is **rescue, not defeat**: hit the cage until it breaks and the lion goes free.
 - Every cage hit does small damage (8 of 100 hp). A cage hit counts at most once per 0.5 s, and the same ball cannot score again for 1.5 s. This stops a ball shuttling between the cage and a mushroom from scoring repeatedly.
-- Completing the flower word gives one random power-up and does not damage the cage. Only multiball exists so far (three balls total). Bomb ball and others are ideas.
+- Completing the flower word gives one random power-up and does not damage the cage. Only multiball exists so far, and it works: a MULTIBALL! banner shows and two extra balls pop up from the same spot as a normal ball. Bomb ball and others are ideas.
 - Three balls per game. A drain only costs a ball when it is the last one in play. Draining resets the flowers.
 - Letters became **flowers** (closed bud when unlit, bloom when lit, mixed colours, no letters on them).
-- Multiball is meant to spill from a landmark at a top corner (hollow tree), not the middle. Not built yet.
+- Multiball works, but the extra balls pop up from the normal spot for now. Later they should spill from a landmark at a top corner (a hollow tree), not the middle. The hollow tree is not built yet.
 
 ## Controls
 
@@ -88,4 +88,4 @@ Decisions made by Sandeep (the designer), with the reason where one was given. "
 
 ## Still open / later
 
-Forest-entrance art for the trail ends, stumps as outside decoration, sunken forest border and ledges, hollow tree for multiball, flower re-scatter, a water wheel by the pool, a ladybug or butterfly, sound, a wooden ramp or path loop idea, level two onward (table layout changes after every couple of levels, new creature per level). Then: stained glass puzzle, car runner.
+Forest-entrance art for the trail ends, stumps as outside decoration, sunken forest border and ledges, hollow tree for the multiball balls to spill from, flower re-scatter, a water wheel by the pool, a ladybug or butterfly, sound, a wooden ramp or path loop idea, level two onward (table layout changes after every couple of levels, new creature per level). Then: stained glass puzzle, car runner.

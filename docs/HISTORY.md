@@ -33,4 +33,4 @@ Final check was run on build version 42. The one open question it raised (does a
 
 ## Next
 
-Forest-entrance art, sunken forest border and ledges, hollow tree for multiball, flower re-scatter, water wheel, sound; then more levels with a new creature and table layout every couple of levels.
+Forest-entrance art, sunken forest border and ledges, hollow tree for the multiball balls to spill from, flower re-scatter, water wheel, sound; then more levels with a new creature and table layout every couple of levels.
