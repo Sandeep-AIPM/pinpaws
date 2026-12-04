@@ -1,6 +1,6 @@
 # PINPAWS
 
-> **Work in progress.** PINPAWS is still being built and tuned. Expect rough edges, placeholder art (for example the trees at the trail ends) and missing features (sound, more levels). The notes in `docs/` describe the current build and will change.
+> **Work in progress.** PINPAWS is still being built and tuned. Expect rough edges, placeholder art (for example the trees at the trail ends) and missing features (more levels). The notes in `docs/` describe the current build and will change.
 
 **A casual, portrait-first pinball rescue game. A lion sleeps in a cage at the top of a forest table: hit the cage to set him free. Play in the browser, on a phone or a desktop.**
 
@@ -31,6 +31,7 @@ It runs in any modern phone or desktop browser. Nothing to install. Best on a ph
 - **Two wooden posts** above the lower flippers, and **seven flowers** (P-I-N-P-A-W-S) to bloom. Bloom all seven flowers for multiball: a MULTIBALL! banner shows and two extra balls pop up from the same spot as a normal ball. Later, the extra balls will spill from a hollow tree at the top of the table.
 - **The lion's cage.** Every hit damages it, shown on the heart bar. A small 'Help' bubble over the lion gives new players a hint. It shows at the start and comes back if the lion has not been hit for a while. When the cage breaks, the lion is free.
 - **Lucky and skilled shots.** About 15% of cage hits should come from lucky bounces, so skill wins games but no two games feel the same.
+- **Sound effects.** Flippers, scenery and each animal have distinct cues. The flowers chime as the letters light up, and victory and defeat each have their own jingle.
 - **One style.** Chunky outlines and glossy fills, all drawn in code.
 
 ## How to play
@@ -40,9 +41,11 @@ It runs in any modern phone or desktop browser. Nothing to install. Best on a ph
 3. Hit the cage to break it before the balls run out. The lion cheers when he is free.
 4. When the last ball drains you lose one of your three balls and the flowers reset.
 
+Use the sound effects button in Pause or press M to mute and unmute. The game remembers your choice.
+
 ## Run locally
 
-PINPAWS is one self-contained HTML file. Open `game/index.html` in a browser, or serve the folder:
+Open `game/index.html` in a browser, or serve the folder:
 
 ```bash
 npx serve game
@@ -52,7 +55,7 @@ It loads one Google font (Baloo 2). Everything else is drawn in code.
 
 ## Tech
 
-- Plain HTML, CSS and JavaScript in a single file: `game/index.html`. No build step and no dependencies.
+- Plain HTML, CSS and JavaScript in `game/index.html` with a Web Audio sound bank in `game/sound.js`. No build step and no dependencies.
 - A canvas game with a fixed physics step. The tilt is faked by drawing the flat table in 4 pixel strips with perspective.
 - **All art is drawn in code.** There are no image files in the game.
 - Deployed to GitHub Pages by a GitHub Actions workflow on every push to `main`. It publishes the `game` folder.
@@ -78,7 +81,7 @@ PINPAWS was made as a design-and-iterate experiment with [Claude Code](https://c
 | `docs/layout/` | Layout pictures. `master-layout.png` is the final layout; the others are earlier options kept for history. |
 | `screenshots/` | The pictures above, taken from the running game. |
 
-**Still to do:** forest-entrance art at the trail ends, stumps outside the table, a sunken forest border, a hollow tree for the multiball balls to spill from, flower re-scatter, a water wheel and sound.
+**Still to do:** forest-entrance art at the trail ends, stumps outside the table, a sunken forest border, a hollow tree for the multiball balls to spill from, flower re-scatter, and a water wheel.
 
 ## License
 
