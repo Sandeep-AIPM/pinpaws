@@ -15,10 +15,25 @@
   }
   html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); overflow: hidden; }
   canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  #sound {
+    position: fixed; z-index: 1; left: 50%; bottom: max(12px, env(safe-area-inset-bottom));
+    transform: translateX(-50%); min-height: 44px; padding: 6px 16px;
+    color: #38281d; background: #fff6e2; border: 2px solid #5c3a20; border-radius: 16px;
+    font: 800 17px 'Baloo 2', system-ui, sans-serif; white-space: nowrap; cursor: pointer;
+    touch-action: manipulation; -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  #sound:focus-visible { outline: 3px solid #ffd84d; outline-offset: 3px; }
 </style>
 <canvas id="c"></canvas>
+<button id="sound" type="button" aria-label="Mute sound effects" aria-pressed="false" hidden>Sound effects on</button>
+<script src="sound.js"></script>
 <script>
 (() => {
+  const sound = window.PinPawsSound;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const impactLevel = speed => Math.min(1, .32 + speed / 850);
+
   // ---------- constants (logical table units, 420 x 720) ----------
   // Physics stays flat 2D at all times. Everything that sets the feel lives in this block.
   const W = 420, H = 716;  // pass 5: wider (was 360). pass 6: tighter apron (was 720); the table also grows upward by TOPADD
@@ -242,6 +257,8 @@
         if (K.spread) { const a = (Math.random() - 0.5) * K.spread, ca = Math.cos(a), sa = Math.sin(a), nvx = b.vx * ca - b.vy * sa; b.vy = b.vx * sa + b.vy * ca; b.vx = nvx; }
         { const sp = Math.hypot(b.vx, b.vy); if (sp > MAX_SPEED) { b.vx *= MAX_SPEED / sp; b.vy *= MAX_SPEED / sp; } }
         animalHits++; b.animAge = b.age; an.bounced = 1;
+        an.hitX = -nx; an.hitY = -ny;
+        sound.play(an.type, impactLevel(-vn));
         const bb = b.burst; if (bb && bb.id === an.id && b.age - bb.t0 < 2) { if (++bb.n >= 4) { (b.ign || (b.ign = {}))[an.id] = ANIMAL.ignoreT; b.burst = null; } } else b.burst = { id: an.id, t0: b.age, n: 1 };   // riding on one animal with hop after hop (4 bounces within 2 s): it lets the ball go
         animalLog.push({ type: an.type, x: b.x, y: b.y, vx: b.vx, vy: b.vy, b }); if (animalLog.length > 600) animalLog.shift();
       }
@@ -270,26 +287,30 @@
     }
   }
   function hitCage(b) {
-    if (state !== 'play' || cage.cool > 0 || (b && b.cageT > 0)) return;   // one hit per half second, and the same ball cannot score again for ballCool seconds: a ball shuttling between the cage and a mushroom scores once, not again and again
+    if (state !== 'play') return;
+    if (cage.cool > 0 || (b && b.cageT > 0)) { sound.play('cageTap'); return; }   // one hit per half second, and the same ball cannot score again for ballCool seconds: a ball shuttling between the cage and a mushroom scores once, not again and again
     if (b) b.cageT = GOAL.ballCool;
-    cage.cool = GOAL.hitCool; cage.hp = Math.max(0, cage.hp - GOAL.damage); cage.worry = 1.1; cage.hits++; helpIdle = 0; helpT = Math.min(helpT, HELP.fade);
+    cage.cool = GOAL.hitCool; cage.hp = Math.max(0, cage.hp - GOAL.damage); cage.worry = 1.1; cage.react = 1; cage.hits++; helpIdle = 0; helpT = Math.min(helpT, HELP.fade);
     { const fr = cage.hp / GOAL.hp, every = fr > 0.66 ? TWITCH.every[0] : fr > 0.33 ? TWITCH.every[1] : TWITCH.every[2]; if (cage.hits % every === 0) cage.tw = { kind: ['ear', 'eye', 'shift'][cage.twN++ % 3], t: 0 }; }
-    burst(b.x, b.y, 8, 220, ['#e6b73e', '#c99a62', '#fff0b0']);
-    if (cage.hp <= 0) { state = 'won'; celebT = 0; balls.length = 0; pending.length = 0; burst(cage.x, cage.y, 50, 420, ['#e6b73e', '#f2a33a', '#fff0b0', '#d9453b', '#8fd18f']); }
+    sound.play('cage');
+    burst(b ? b.x : cage.x, b ? b.y : cage.y, 8, 220, ['#e6b73e', '#c99a62', '#fff0b0']);
+    if (cage.hp <= 0) { sound.play('win'); state = 'won'; celebT = 0; balls.length = 0; pending.length = 0; burst(cage.x, cage.y, 50, 420, ['#e6b73e', '#f2a33a', '#fff0b0', '#d9453b', '#8fd18f']); }
   }
   // the last ball in play drained: one of the three is gone, and the lit letters go out
   function loseBall() {
     if (state !== 'play') return;
     ballsLeft--; serveT = 0.9; resetLetters();
-    if (ballsLeft <= 0) { state = 'lost'; endT = 0; }
+    if (ballsLeft <= 0) { sound.play('lose'); state = 'lost'; endT = 0; }
   }
   function restart() {
-    animals = []; HERD.wait = HERD.first; HERD.force = null; FROG.act = -1; FROG.cool = 0; FROG.tgt = null; cage.hp = GOAL.hp; cage.pulse = 0; cage.hits = 0; cage.worry = 0; cage.tw = null; helpT = helpDur = HELP.show; helpIdle = 0; state = 'play'; ballsLeft = GOAL.balls; balls = []; pending = []; serveT = 0.6; particles.length = 0;
+    sound.stop();
+    animals = []; HERD.wait = HERD.first; HERD.force = null; FROG.act = -1; FROG.cool = 0; FROG.tgt = null; cage.hp = GOAL.hp; cage.pulse = 0; cage.hits = 0; cage.worry = 0; cage.react = 0; cage.tw = null; helpT = helpDur = HELP.show; helpIdle = 0; state = 'play'; ballsLeft = GOAL.balls; balls = []; pending = []; serveT = 0.6; particles.length = 0;
     resetLetters(); banner = null;
     flippers.forEach(f => { f.held = false; f.hold = 0; });
   }
 
   function spawn() {
+    sound.play('serve');
     const dir = Math.random() < 0.5 ? -1 : 1;
     balls.push({ x: W / 2, y: FL.pivotY + 26, vx: dir * (POPUP.drift[0] + Math.random() * (POPUP.drift[1] - POPUP.drift[0])), vy: POPUP.vy, ghost: true, age: 0, still: 0, tcool: 0 });
   }
@@ -298,11 +319,13 @@
   function lightFlower(f) {
     if (f.lit || wordT > 0) return;
     f.lit = true;
+    sound.play('flower', 1, [1, 1.122, 1.26, 1.335, 1.498, 1.682, 1.888][flowers.indexOf(f)]);
     burst(f.x, f.y, 10, 200, [f.color, '#fff0b0']);
     if (flowers.every(o => o.lit)) { wordT = 1.4; givePowerup(POWERUPS[Math.floor(Math.random() * POWERUPS.length)]); }
   }
   function givePowerup(kind) {
     if (kind === 'multiball') {
+      sound.play('multiball');
       for (let i = 0; i < MULTIBALL_EXTRA; i++) pending.push(0.3 + i * 0.35);
       banner = { text: 'MULTIBALL!', t: 1.6 };
     }
@@ -332,9 +355,11 @@
         const tx = b.vx - vn * nx, ty = b.vy - vn * ny;
         { const sl = kicker.slide == null ? SLING_SLIDE : kicker.slide; b.vx = tx * sl + kx * out; b.vy = ty * sl + ky * out; }
         kicker.pulse = 1; kicker.cool = SLING_COOL;
+        sound.play('post', impactLevel(-vn));
       } else {
         const e = kicker ? (-vn > 120 ? 0.2 : 0) : (-vn > 60 ? WALL_E : 0);
         b.vx -= (1 + e) * vn * nx; b.vy -= (1 + e) * vn * ny;
+        if (-vn > 95) sound.play('wall', impactLevel(-vn));
       }
     }
   }
@@ -355,6 +380,7 @@
       c.pulse = 1;
     } else {
       b.vx -= (1 + STUMP_E) * vn * nx; b.vy -= (1 + STUMP_E) * vn * ny;
+      if (-vn > 65) sound.play('rock', impactLevel(-vn));
     }
     return true;
   }
@@ -387,6 +413,7 @@
     const out = Math.max(-vn * BUMPER_E, kick);
     b.vx += (out - vn) * nx; b.vy += (out - vn) * ny - out * BUMPER_LIFT;   // the kick leans upward: a mushroom pops a ball up the table, not down toward the drain
     o.pulse = 1;
+    sound.play('mushroom', impactLevel(-vn));
     return true;
   }
 
@@ -425,6 +452,7 @@
     const vn = (b.vx - fvx) * nx + (b.vy - fvy) * ny;
     const under = f.upper && ny > 0.25 && Math.abs(f.w) < 1;   // a ball under a resting upper flipper: the underside is shaped to take the bounce out, so the ball slides off along it instead of dropping straight back
     if (vn < 0) {
+      if (-vn > 85) sound.play('flipperHit', impactLevel(-vn));
       const e = under ? 0 : Math.abs(f.w) > 1 ? 0.3 : (-vn > 60 ? 0.25 : 0);
       b.vx -= (1 + e) * vn * nx; b.vy -= (1 + e) * vn * ny;
       if (Math.abs(f.w) > 1) { const sp = Math.hypot(b.vx, b.vy); const cap = FLIP_CAP * (FLIP_CAP_BASE + (1 - FLIP_CAP_BASE) * t * t); if (sp > cap) { b.vx *= cap / sp; b.vy *= cap / sp; } }
@@ -458,6 +486,7 @@
         FROG.pushed = true; const b = FROG.tgt;
         if (b && balls.includes(b) && !b.pipe && inPool(b.x, b.y, 1.2)) {
           const th = (Math.random() * 2 - 1) * FROG.arc; b.vx = Math.sin(th) * FROG.speed; b.vy = -Math.cos(th) * FROG.speed; FROG.count++; FROG.log.push(th); if (FROG.log.length > 600) FROG.log.shift();
+          sound.play('frog');
           burst(b.x, b.y, 8, 150, ['#9fe27c', '#fff6b8', '#cfeeff']);
         }
       }
@@ -465,6 +494,7 @@
     }
     for (const f of flowers) f.bloom = f.lit ? Math.min(1, f.bloom + dt * 4) : Math.max(0, f.bloom - dt * 6);
     cage.pulse = Math.max(0, cage.pulse - dt * 4);
+    cage.react = Math.max(0, (cage.react || 0) - dt * 3.5);
     cage.cool -= dt; cage.worry = Math.max(0, cage.worry - dt); if (cage.tw && (cage.tw.t += dt) >= TWITCH.dur) cage.tw = null;
     if (wordT > 0) { wordT -= dt; if (wordT <= 0) resetLetters(); }
     if (state !== 'play') return;
@@ -478,6 +508,7 @@
       if (stepBall(b, dt) === 'drain') drained.push(b);
     }
     if (drained.length) {
+      if (ballsLeft > 1 || drained.length < balls.length || pending.length) sound.play('drain');
       balls = balls.filter(b => !drained.includes(b)); drains += drained.length;
       if (!balls.length && !pending.length) loseBall(); // only the last ball in play costs one of the three
     }
@@ -494,7 +525,7 @@
         { const side = Math.sign(ex) || (o.x < W / 2 ? 1 : -1), d = side < 0 ? o.exitL : o.exitR; ex = d[0]; ey = d[1]; }   // the side is kept; the direction is this gate's fixed one
         b.vx = ex * sp; b.vy = ey * sp;
         b.x = o.x + ex * 6; b.y = o.y + ey * 6;  // pops out a little ahead of the gate centre
-        b.pipe = null; b.skip = o; b.gateLock = TUNNEL.lockAny; b.tcool = Math.max(TUNNEL.cool, TUNNEL.lockSame); o.pulse = 1; burst(o.x, o.y, 16, 300, LEAF);
+        b.pipe = null; b.skip = o; b.gateLock = TUNNEL.lockAny; b.tcool = Math.max(TUNNEL.cool, TUNNEL.lockSame); o.pulse = 1; burst(o.x, o.y, 16, 300, LEAF); sound.play('tunnelOut');
       }
       return;
     }
@@ -518,7 +549,7 @@
         if ((b.vx * dx + b.vy * dy) / sp0 <= ARROW.align) return;
         b.vx += dx * sp0 * ARROW.boost; b.vy += dy * sp0 * ARROW.boost;
         const sp1 = Math.hypot(b.vx, b.vy); if (sp1 > MAX_SPEED) { b.vx *= MAX_SPEED / sp1; b.vy *= MAX_SPEED / sp1; }
-        (b.arrT || (b.arrT = {}))[i] = ARROW.cool; ar.pulse = 1; arrowHits++;
+        (b.arrT || (b.arrT = {}))[i] = ARROW.cool; ar.pulse = 1; arrowHits++; sound.play('boost');
       });
     }
     if (!b.ghost) for (const f of flowers) if (!f.lit && Math.hypot(b.x - f.x, b.y - f.y) < f.r + R * 0.6) lightFlower(f);
@@ -526,7 +557,7 @@
       portals.forEach((t, i) => {
         if (b.pipe || b.gateLock > 0 || (b.skip === t && b.tcool > 0)) return; // the gate that just released this ball (and, for a while, every gate) ignores it
         if (b.gateT > 0 && b.gateUses >= TUNNEL.maxUses) return;  // a ball that has used the gates twice in a row cannot ping-pong any more
-        if (Math.hypot(b.x - t.x, b.y - t.y) < t.r) { b.gateUses = (b.gateT > 0 ? b.gateUses : 0) + 1; b.gateT = TUNNEL.window; b.pipe = { t: TUNNEL.time, to: portals[1 - i], dx: b.vx, dy: b.vy, sp: Math.hypot(b.vx, b.vy) }; b.vx = b.vy = 0; t.pulse = 1; burst(t.x, t.y, 12, 200, LEAF); }
+        if (Math.hypot(b.x - t.x, b.y - t.y) < t.r) { b.gateUses = (b.gateT > 0 ? b.gateUses : 0) + 1; b.gateT = TUNNEL.window; b.pipe = { t: TUNNEL.time, to: portals[1 - i], dx: b.vx, dy: b.vy, sp: Math.hypot(b.vx, b.vy) }; b.vx = b.vy = 0; t.pulse = 1; burst(t.x, t.y, 12, 200, LEAF); sound.play('tunnelIn'); }
       });
       if (b.pipe) return;
     }
@@ -559,13 +590,38 @@
   const touches = new Map(); // pointerId -> flipper index
 
   function setFlip(i, down) {
+    if (down && flippers.some(f => f.side === i && !f.held)) sound.play('flip');
     for (const f of flippers) {
       if (f.side !== i) continue;
       if (down) { f.held = true; f.hold = FL.minHold; started = true; }
       else f.held = false;
     }
   }
-  function togglePause(v) { paused = v; }
+  const soundButton = document.getElementById('sound');
+  function updateSoundButton() {
+    soundButton.setAttribute('aria-pressed', String(sound.muted));
+    soundButton.textContent = sound.muted ? 'Sound effects off' : 'Sound effects on';
+  }
+  function toggleSound() {
+    sound.setMuted(!sound.muted);
+    updateSoundButton();
+    if (!sound.muted) { sound.unlock(); sound.play('flip'); }
+  }
+  soundButton.addEventListener('click', toggleSound);
+  soundButton.addEventListener('contextmenu', e => e.preventDefault());
+  updateSoundButton();
+  function togglePause(v) {
+    const restoreFocus = !v && document.activeElement === soundButton;
+    paused = v;
+    soundButton.hidden = !v;
+    if (v) sound.stop();
+    if (restoreFocus) canvas.focus({ preventScroll: true });
+  }
+  // Touch activation may arrive at release, depending on the browser.
+  for (const type of ['pointerdown', 'pointerup', 'touchend']) {
+    canvas.addEventListener(type, e => { if (e.isTrusted) sound.unlock(); }, true);
+  }
+  addEventListener('pagehide', sound.stop);
   // the win / lose screen can be dismissed a moment after it appears, so a stray tap does not skip it
   const endReady = () => (state === 'lost' && endT > 0.6) || (state === 'won' && celebT > GOAL.celebrate + 0.5);
 
@@ -609,9 +665,14 @@
   const keysDown = [new Set(), new Set()];
   function onKey(e, down) {
     const c = codeOf(e), side = keyL.has(c) ? 0 : keyR.has(c) ? 1 : -1;
-    if (side >= 0 || c === 'KeyP' || c === 'Escape' || c === 'Space') e.preventDefault(); // stop arrows scrolling the page
+    const playKey = side >= 0 || c === 'Space' || c === 'Enter';
+    if (e.target === soundButton && (c === 'Space' || c === 'Enter')) return;
+    if (!playKey && c !== 'KeyP' && c !== 'Escape' && c !== 'KeyM') return;
+    e.preventDefault();
     if (down) {
       if (e.repeat) return;
+      if (e.isTrusted) sound.unlock();
+      if (c === 'KeyM') { toggleSound(); return; }
       if (c === 'KeyP' || c === 'Escape') { togglePause(!paused); return; }
       if (paused) togglePause(false);
       if (state !== 'play') { if (endReady()) restart(); return; }
@@ -626,8 +687,8 @@
   // make sure the page has keyboard focus (matters when shown inside a frame)
   canvas.tabIndex = 0; canvas.style.outline = 'none';
   const grabFocus = () => { try { window.focus(); canvas.focus({ preventScroll: true }); } catch (_) {} };
-  grabFocus(); addEventListener('pointerdown', grabFocus, true); addEventListener('load', grabFocus);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { paused = true; touches.clear(); flippers.forEach(f => f.held = false); } });
+  grabFocus(); canvas.addEventListener('pointerdown', grabFocus, true); addEventListener('load', grabFocus);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { togglePause(true); releaseAll(); } });
 
   function resize() {
     dpr = Math.min(devicePixelRatio || 1, 2);
@@ -1088,11 +1149,26 @@
   }
   function drawAnimal(an) {
     ctx.save(); ctx.translate(an.x, an.y);
-    const pop = 1 + 0.1 * (an.bounced || 0); ctx.scale(pop, pop);
+    const hit = an.bounced || 0;
+    if (hit && !reducedMotion.matches) {
+      ctx.translate(an.hitX * hit * 5, an.hitY * hit * 5);
+      ctx.scale(1 + .16 * hit, 1 - .16 * hit);
+    }
     if (an.type === 'sheep') drawSheep(an.face, an.ph);
     else if (an.type === 'deer') drawDeer(an.face, an.ph);
     else drawBunny(an.face, an.ph, Math.abs(Math.sin(an.ph * 0.5)) * 7);
+    if (hit > 0) drawImpactMarks(an.r + 4, -12, hit);
     ctx.restore();
+  }
+  function drawImpactMarks(x, y, life) {
+    ctx.save(); ctx.globalAlpha *= life;
+    ctx.strokeStyle = '#fff6c4'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (const side of [-1, 1]) {
+      ctx.moveTo(side * x, y); ctx.lineTo(side * (x + 5), y - 4);
+      ctx.moveTo(side * x, y + 6); ctx.lineTo(side * (x + 6), y + 6);
+    }
+    ctx.stroke(); ctx.restore();
   }
   function drawAnimals() { // clipped to the table, then the rim repainted at the two path ends, so each animal walks out from under the wall
     if (!animals.length) return;
@@ -1404,16 +1480,19 @@
       drawLion(cage.x, cage.y - 2 - Math.abs(Math.sin(celebT * 7)) * 16, 1.15, "happy");
       return;
     }
-    const wob = Math.sin(clock * 55) * 2.2 * cage.pulse;
+    const wob = reducedMotion.matches ? 0 : Math.sin(clock * 55) * 2.2 * cage.pulse;
     shadow(bx + 2, by + CAGE_RY + 9, CAGE_RX + 12, 9, 0.28);
     ctx.save(); ctx.translate(bx + wob, by);
     const cracks = Math.floor((1 - frac) * 6), crooked = frac < 0.5 ? [1, 5, 9, 14] : [], missing = frac < 0.25 ? 4 : -1;
     const slat = i => { const s = slatPos(i); if (i === missing) return; ctx.save(); ctx.translate(s.x, s.y); if (crooked.includes(i)) ctx.rotate((i % 2 ? 0.16 : -0.14)); drawSlat(s.h, SLAT_CRACK_ORDER.slice(0, cracks).includes(i), cage.pulse > 0.3); ctx.restore(); };
     drawRail(12, 'back'); drawRail(26, 'back');
     for (let i = 0; i < SLATS; i++) if (slatPos(i).back) slat(i);
-    const sq = Math.sin(clock * 40) * 0.07 * cage.pulse, mood = cage.worry > 0 || frac < 0.3 ? 'worried' : 'sleep';
-    ctx.save(); ctx.translate(0, -CAGE_OY - 5); ctx.scale(1 + sq, 1 - sq);
-    drawLion(0, 0, LION_K, mood, frac < 0.35, cage.tw ? { kind: cage.tw.kind, p: cage.tw.t / TWITCH.dur } : null); ctx.restore();
+    const hit = cage.react || 0, sq = reducedMotion.matches ? 0 : .14 * hit;
+    const mood = cage.worry > 0 || frac < 0.3 ? 'worried' : 'sleep';
+    ctx.save(); ctx.translate(0, -CAGE_OY - 5 + sq * 24); ctx.scale(1 + sq, 1 - sq);
+    drawLion(0, 0, LION_K, mood, frac < 0.35, cage.tw ? { kind: cage.tw.kind, p: cage.tw.t / TWITCH.dur } : null);
+    if (hit) drawImpactMarks(31, -15, hit);
+    ctx.restore();
     drawRail(4, 'front');
     for (let i = 0; i < SLATS; i++) if (!slatPos(i).back && Math.abs(slatPos(i).x) > GATE.w / 2 + 3) slat(i);   // the low front posts, except where the gate stands
     drawCageGate(frac);
